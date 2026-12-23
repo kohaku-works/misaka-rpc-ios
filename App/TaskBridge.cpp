@@ -230,14 +230,12 @@ static char * infer_impl(const char * prompt, int max_tokens,
             return nullptr;
         }
         if (llama_vocab_is_eog(vocab, id)) break;
-        try {
-            llama_sampler_accept(smpl, id);
-        } catch (const std::exception &) {
-            // Accepting a token the grammar no longer expects (e.g. the
-            // first token after the root rule completed) throws in
-            // llama.cpp. Drop that token; output so far is the result.
-            break;
-        }
+        // NOTE: llama_sampler_sample() already accepts the token
+        // internally (apply + select + accept). Calling
+        // llama_sampler_accept() again double-advances stateful
+        // samplers: with a grammar, the second accept of the same
+        // token throws, which previously discarded the first token
+        // and returned empty output for every grammar request.
         char piece[256];
         int32_t pn = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, false);
         if (pn > 0) out.append(piece, pn);

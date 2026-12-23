@@ -173,7 +173,7 @@ enum MisakaTaskServer {
             let state = misaka_task_model_state()
             let name = state == 2 ? "loaded" : (state == 1 ? "present" : "missing")
             return json(["id": id, "ok": true, "task": task,
-                         "version": "v8-grammar-fix",
+                         "version": "v9-grammar-fix2",
                          "model_state": name, "port": 50060,
                          "upload_received": uploadReceived,
                          "upload_expected": uploadExpected])
@@ -224,7 +224,7 @@ enum MisakaTaskServer {
             misaka_task_free_string(cstr)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return json(["id": id, "ok": true, "task": task,
-                         "version": "v8-grammar-fix",
+                         "version": "v9-grammar-fix2",
                          "grammar_applied": grammar != nil && !(grammar!.isEmpty),
                          "text": text, "elapsed_ms": ms])
         default:
