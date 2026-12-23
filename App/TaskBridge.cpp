@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -113,6 +114,23 @@ static std::string strip_think(const std::string & in) {
         if (close == std::string::npos) break; // unclosed: drop the rest
         pos = close + 8;
     }
+    // Stray closing tags: the <think> opener is banned during sampling, but
+    // the model still emits </think> after its (suppressed) reasoning.
+    // Remove any that remain so structured output parses.
+    {
+        std::string cleaned;
+        size_t p = 0;
+        while (true) {
+            size_t c = out.find("</think>", p);
+            if (c == std::string::npos) {
+                cleaned.append(out, p, std::string::npos);
+                break;
+            }
+            cleaned.append(out, p, c - p);
+            p = c + 8;
+        }
+        out = cleaned;
+    }
     size_t first = out.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return "";
     size_t last = out.find_last_not_of(" \t\r\n");
@@ -152,18 +170,9 @@ static char * infer_impl(const char * prompt, int max_tokens,
 
     llama_sampler * smpl = llama_sampler_chain_init(
         llama_sampler_chain_default_params());
-    // Grammar constraint first: it masks logits to the GBNF shape so the
-    // output parses by construction (format failures cannot occur).
-    if (grammar && grammar[0]) {
-        llama_sampler * g = llama_sampler_init_grammar(vocab, grammar, "root");
-        if (!g) {
-            g_load_error = "grammar_init_failed";
-            llama_sampler_free(smpl);
-            return nullptr;
-        }
-        llama_sampler_chain_add(smpl, g);
-    }
     // Ban the <think> token itself so no tokens are spent on reasoning.
+    // Bias goes before the grammar so the grammar mask is the last word
+    // on which tokens are allowed.
     {
         llama_token think_tok[4];
         int32_t tn = llama_tokenize(vocab, "<think>", 7, think_tok, 4,
@@ -173,6 +182,25 @@ static char * infer_impl(const char * prompt, int max_tokens,
             llama_sampler_chain_add(smpl, llama_sampler_init_logit_bias(
                 llama_vocab_n_tokens(vocab), 1, &bias));
         }
+    }
+    // Grammar constraint: masks logits to the GBNF shape so the output
+    // parses by construction. Init can throw on a malformed grammar;
+    // never let an exception cross into Swift (that aborts the app).
+    if (grammar && grammar[0]) {
+        llama_sampler * g = nullptr;
+        try {
+            g = llama_sampler_init_grammar(vocab, grammar, "root");
+        } catch (const std::exception & e) {
+            g_load_error = std::string("grammar_init_failed: ") + e.what();
+            llama_sampler_free(smpl);
+            return nullptr;
+        }
+        if (!g) {
+            g_load_error = "grammar_init_failed";
+            llama_sampler_free(smpl);
+            return nullptr;
+        }
+        llama_sampler_chain_add(smpl, g);
     }
     if (temperature <= 0.0f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -189,12 +217,30 @@ static char * infer_impl(const char * prompt, int max_tokens,
             llama_sampler_free(smpl);
             return nullptr;
         }
-        llama_token id = llama_sampler_sample(smpl, g_ctx, -1);
+        llama_token id;
+        try {
+            id = llama_sampler_sample(smpl, g_ctx, -1);
+        } catch (const std::exception & e) {
+            // Grammar stack exhausted (output complete) can throw here
+            // or in accept. If we already have output, keep it; an
+            // uncaught throw would abort the whole app.
+            if (!out.empty()) break;
+            g_load_error = std::string("sample_failed: ") + e.what();
+            llama_sampler_free(smpl);
+            return nullptr;
+        }
         if (llama_vocab_is_eog(vocab, id)) break;
+        try {
+            llama_sampler_accept(smpl, id);
+        } catch (const std::exception &) {
+            // Accepting a token the grammar no longer expects (e.g. the
+            // first token after the root rule completed) throws in
+            // llama.cpp. Drop that token; output so far is the result.
+            break;
+        }
         char piece[256];
         int32_t pn = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, false);
         if (pn > 0) out.append(piece, pn);
-        llama_sampler_accept(smpl, id);
         batch = llama_batch_get_one(&id, 1);
     }
     llama_sampler_free(smpl);
