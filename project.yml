@@ -1,0 +1,20 @@
+name: MisakaRpc
+options:
+  bundleIdPrefix: works.kohaku
+targets:
+  MisakaRpc:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: works.kohaku.misakarpc
+        SWIFT_OBJC_BRIDGING_HEADER: App/RpcBridge.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/out/include
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/out/lib
+        OTHER_LDFLAGS: [-lggml_ios, -lc++]
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+      - sdk: Accelerate.framework
+      - sdk: Foundation.framework
