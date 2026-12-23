@@ -120,8 +120,9 @@ static std::string strip_think(const std::string & in) {
 }
 
 // Returns malloc'd UTF-8 text, or nullptr on error (see misaka_task_last_error).
-extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
-                                    float temperature) {
+// grammar is an optional GBNF string (root rule); nullptr/empty = unconstrained.
+static char * infer_impl(const char * prompt, int max_tokens,
+                         float temperature, const char * grammar) {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!ensure_loaded_locked()) return nullptr;
     if (max_tokens <= 0) max_tokens = 128;
@@ -151,6 +152,17 @@ extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
 
     llama_sampler * smpl = llama_sampler_chain_init(
         llama_sampler_chain_default_params());
+    // Grammar constraint first: it masks logits to the GBNF shape so the
+    // output parses by construction (format failures cannot occur).
+    if (grammar && grammar[0]) {
+        llama_sampler * g = llama_sampler_init_grammar(vocab, grammar, "root");
+        if (!g) {
+            g_load_error = "grammar_init_failed";
+            llama_sampler_free(smpl);
+            return nullptr;
+        }
+        llama_sampler_chain_add(smpl, g);
+    }
     // Ban the <think> token itself so no tokens are spent on reasoning.
     {
         llama_token think_tok[4];
@@ -191,6 +203,18 @@ extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
     char * result = (char *)malloc(cleaned.size() + 1);
     memcpy(result, cleaned.c_str(), cleaned.size() + 1);
     return result;
+}
+
+extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
+                                    float temperature) {
+    return infer_impl(prompt, max_tokens, temperature, nullptr);
+}
+
+extern "C" char * misaka_task_infer_grammar(const char * prompt,
+                                            int max_tokens,
+                                            float temperature,
+                                            const char * grammar) {
+    return infer_impl(prompt, max_tokens, temperature, grammar);
 }
 
 // Called after a model upload replaces Documents/model.gguf.

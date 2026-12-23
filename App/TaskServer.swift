@@ -195,10 +195,26 @@ enum MisakaTaskServer {
             }
             let maxTokens = (obj["max_tokens"] as? NSNumber)?.int32Value ?? 128
             let temperature = (obj["temperature"] as? NSNumber)?.floatValue ?? 0
+            // Optional GBNF grammar (root rule) constraining output shape.
+            let grammar = obj["grammar"] as? String
+            if let grammar, grammar.count > 8192 {
+                return json(["id": id, "ok": false, "error": "grammar_too_large"])
+            }
             let started = Date()
-            guard let cstr = prompt.withCString({
-                misaka_task_infer($0, maxTokens, temperature)
-            }) else {
+            let infer: () -> UnsafeMutablePointer<CChar>? = {
+                if let grammar, !grammar.isEmpty {
+                    return prompt.withCString { p in
+                        grammar.withCString { g in
+                            misaka_task_infer_grammar(p, maxTokens,
+                                                      temperature, g)
+                        }
+                    }
+                }
+                return prompt.withCString {
+                    misaka_task_infer($0, maxTokens, temperature)
+                }
+            }
+            guard let cstr = infer() else {
                 let err = String(cString: misaka_task_last_error())
                 return json(["id": id, "ok": false,
                              "error": err.isEmpty ? "inference_failed" : err])
