@@ -1,5 +1,6 @@
 #include "RpcBridge.h"
 #include "llama.h"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -68,21 +69,54 @@ static bool ensure_loaded_locked() {
     return true;
 }
 
+// Thinking suppression, held once app-side as a preset. Callers never add
+// per-request instructions. Three layers:
+//  1. system preset below (Qwen-style /no_think equivalent)
+//  2. logit bias banning the <think> token during sampling
+//  3. strip_think() removing any think block that still slips through
+static const char * kSystemPreset =
+    "You are a resident worker AI. Answer directly with only the result. "
+    "Do not output reasoning, explanations of your process, or <think> blocks. "
+    "/no_think";
+
 static std::string apply_template_locked(const std::string & prompt) {
     const char * tmpl = llama_model_chat_template(g_model, nullptr);
     if (!tmpl) return prompt;
-    llama_chat_message msgs[1] = {{"user", prompt.c_str()}};
+    llama_chat_message msgs[2] = {{"system", kSystemPreset},
+                                  {"user", prompt.c_str()}};
     std::vector<char> buf(prompt.size() + 1024);
-    int32_t n = llama_chat_apply_template(tmpl, msgs, 1, true, buf.data(),
+    int32_t n = llama_chat_apply_template(tmpl, msgs, 2, true, buf.data(),
                                           (int32_t)buf.size());
     if (n < 0) return prompt;
     if (n > (int32_t)buf.size()) {
         buf.resize(n);
-        n = llama_chat_apply_template(tmpl, msgs, 1, true, buf.data(),
+        n = llama_chat_apply_template(tmpl, msgs, 2, true, buf.data(),
                                       (int32_t)buf.size());
         if (n < 0) return prompt;
     }
     return std::string(buf.data(), n);
+}
+
+// Remove <think>...</think> blocks (including an unclosed trailing one,
+// which happens when max_tokens cuts generation inside the think block).
+static std::string strip_think(const std::string & in) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t open = in.find("<think>", pos);
+        if (open == std::string::npos) {
+            out.append(in, pos, std::string::npos);
+            break;
+        }
+        out.append(in, pos, open - pos);
+        size_t close = in.find("</think>", open + 7);
+        if (close == std::string::npos) break; // unclosed: drop the rest
+        pos = close + 8;
+    }
+    size_t first = out.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    size_t last = out.find_last_not_of(" \t\r\n");
+    return out.substr(first, last - first + 1);
 }
 
 // Returns malloc'd UTF-8 text, or nullptr on error (see misaka_task_last_error).
@@ -117,6 +151,17 @@ extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
 
     llama_sampler * smpl = llama_sampler_chain_init(
         llama_sampler_chain_default_params());
+    // Ban the <think> token itself so no tokens are spent on reasoning.
+    {
+        llama_token think_tok[4];
+        int32_t tn = llama_tokenize(vocab, "<think>", 7, think_tok, 4,
+                                    false, true);
+        if (tn == 1) {
+            llama_logit_bias bias = {think_tok[0], -INFINITY};
+            llama_sampler_chain_add(smpl, llama_sampler_init_logit_bias(
+                llama_vocab_n_tokens(vocab), 1, &bias));
+        }
+    }
     if (temperature <= 0.0f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
     } else {
@@ -142,8 +187,9 @@ extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
     }
     llama_sampler_free(smpl);
     g_load_error.clear();
-    char * result = (char *)malloc(out.size() + 1);
-    memcpy(result, out.c_str(), out.size() + 1);
+    std::string cleaned = strip_think(out);
+    char * result = (char *)malloc(cleaned.size() + 1);
+    memcpy(result, cleaned.c_str(), cleaned.size() + 1);
     return result;
 }
 
