@@ -1,0 +1,28 @@
+name: build-ios-ipa
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch llama.cpp b13598
+        run: git clone --depth 1 --branch b13598 https://github.com/ggml-org/llama.cpp vendor/llama.cpp
+      - name: Build ggml for iOS
+        run: |
+          cmake -S vendor/llama.cpp -B build/ios -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_METAL=OFF -DGGML_RPC=ON -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build/ios --target ggml ggml-base ggml-cpu ggml-rpc -j 4
+          mkdir -p out/lib out/include
+          libtool -static -o out/lib/libggml_ios.a $(find build/ios -name 'libggml*.a')
+          cp vendor/llama.cpp/ggml/include/*.h out/include/
+      - name: Build unsigned IPA
+        run: |
+          brew install xcodegen || true
+          xcodegen generate
+          xcodebuild -project MisakaRpc.xcodeproj -scheme MisakaRpc -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO -derivedDataPath dd build
+          mkdir -p Payload
+          cp -R dd/Build/Products/Release-iphoneos/MisakaRpc.app Payload/
+          zip -r MisakaRpc-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MisakaRpc-unsigned-ipa
+          path: MisakaRpc-unsigned.ipa
