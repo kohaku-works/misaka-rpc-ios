@@ -147,6 +147,14 @@ extern "C" char * misaka_task_infer(const char * prompt, int max_tokens,
     return result;
 }
 
+// Called after a model upload replaces Documents/model.gguf.
+extern "C" void misaka_task_unload(void) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
+    if (g_model) { llama_model_free(g_model); g_model = nullptr; }
+    g_load_error.clear();
+}
+
 extern "C" const char * misaka_task_last_error(void) {
     return g_load_error.c_str();
 }

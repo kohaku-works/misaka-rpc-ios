@@ -7,6 +7,11 @@ import Darwin
 //           {"id":"2","task":"ping"} / {"id":"3","task":"status"}
 // Response: {"id":"1","ok":true,"text":"..."}
 //           {"id":"1","ok":false,"error":"model_not_found: place model.gguf in Documents"}
+// Model upload (sequential chunks, base64, offset-checked):
+//   {"task":"upload_begin","size":382156480}
+//   {"task":"upload_chunk","offset":0,"data":"<base64, <=512KB decoded>"}
+//   {"task":"upload_end","size":382156480}  -> Documents/model.gguf
+//   {"task":"upload_abort"} / {"task":"upload_status"}
 
 enum MisakaTaskServer {
     static func start() {
@@ -59,6 +64,100 @@ enum MisakaTaskServer {
         }
     }
 
+    // Upload state. The server handles one client at a time, so no locking.
+    private static var uploadHandle: FileHandle?
+    private static var uploadExpected: Int64 = 0
+    private static var uploadReceived: Int64 = 0
+
+    private static var documentsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+    private static var tempURL: URL {
+        documentsDir.appendingPathComponent("model.gguf.uploading")
+    }
+    private static var modelURL: URL {
+        documentsDir.appendingPathComponent("model.gguf")
+    }
+
+    private static func uploadBegin(id: Any, obj: [String: Any]) -> Data {
+        guard let size = (obj["size"] as? NSNumber)?.int64Value,
+              size > 0, size <= 4_294_967_296 else {
+            return json(["id": id, "ok": false, "error": "invalid_size"])
+        }
+        try? uploadHandle?.close()
+        uploadHandle = nil
+        try? FileManager.default.removeItem(at: tempURL)
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: tempURL) else {
+            return json(["id": id, "ok": false, "error": "temp_create_failed"])
+        }
+        uploadHandle = handle
+        uploadExpected = size
+        uploadReceived = 0
+        return json(["id": id, "ok": true, "task": "upload_begin",
+                     "expected": size, "received": 0])
+    }
+
+    private static func uploadChunk(id: Any, obj: [String: Any]) -> Data {
+        guard let handle = uploadHandle else {
+            return json(["id": id, "ok": false, "error": "no_upload_in_progress"])
+        }
+        guard let offset = (obj["offset"] as? NSNumber)?.int64Value,
+              let b64 = obj["data"] as? String,
+              let data = Data(base64Encoded: b64) else {
+            return json(["id": id, "ok": false, "error": "invalid_chunk"])
+        }
+        guard offset == uploadReceived else {
+            return json(["id": id, "ok": false, "error": "offset_mismatch",
+                         "expected_offset": uploadReceived])
+        }
+        guard data.count <= 524_288,
+              uploadReceived + Int64(data.count) <= uploadExpected else {
+            return json(["id": id, "ok": false, "error": "chunk_too_large"])
+        }
+        try? handle.write(contentsOf: data)
+        uploadReceived += Int64(data.count)
+        return json(["id": id, "ok": true, "task": "upload_chunk",
+                     "received": uploadReceived, "expected": uploadExpected])
+    }
+
+    private static func uploadEnd(id: Any, obj: [String: Any]) -> Data {
+        guard let handle = uploadHandle else {
+            return json(["id": id, "ok": false, "error": "no_upload_in_progress"])
+        }
+        let declared = (obj["size"] as? NSNumber)?.int64Value ?? uploadExpected
+        guard uploadReceived == uploadExpected, declared == uploadExpected else {
+            return json(["id": id, "ok": false, "error": "size_mismatch",
+                         "received": uploadReceived, "expected": uploadExpected])
+        }
+        try? handle.synchronize()
+        try? handle.close()
+        uploadHandle = nil
+        do {
+            if FileManager.default.fileExists(atPath: modelURL.path) {
+                try FileManager.default.removeItem(at: modelURL)
+            }
+            try FileManager.default.moveItem(at: tempURL, to: modelURL)
+        } catch {
+            return json(["id": id, "ok": false, "error": "finalize_failed"])
+        }
+        let size = uploadExpected
+        uploadExpected = 0
+        uploadReceived = 0
+        misaka_task_unload() // next inference reloads the new model
+        return json(["id": id, "ok": true, "task": "upload_end",
+                     "model_size": size, "model_state": "present"])
+    }
+
+    private static func uploadAbort(id: Any) -> Data {
+        try? uploadHandle?.close()
+        uploadHandle = nil
+        try? FileManager.default.removeItem(at: tempURL)
+        uploadExpected = 0
+        uploadReceived = 0
+        return json(["id": id, "ok": true, "task": "upload_abort"])
+    }
+
     private static func json(_ obj: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
     }
@@ -74,7 +173,22 @@ enum MisakaTaskServer {
             let state = misaka_task_model_state()
             let name = state == 2 ? "loaded" : (state == 1 ? "present" : "missing")
             return json(["id": id, "ok": true, "task": task,
-                         "model_state": name, "port": 50060])
+                         "model_state": name, "port": 50060,
+                         "upload_received": uploadReceived,
+                         "upload_expected": uploadExpected])
+        case "upload_begin":
+            return uploadBegin(id: id, obj: obj)
+        case "upload_chunk":
+            return uploadChunk(id: id, obj: obj)
+        case "upload_end":
+            return uploadEnd(id: id, obj: obj)
+        case "upload_abort":
+            return uploadAbort(id: id)
+        case "upload_status":
+            return json(["id": id, "ok": true, "task": task,
+                         "uploading": uploadHandle != nil,
+                         "received": uploadReceived,
+                         "expected": uploadExpected])
         case "generate", "classify", "extract", "summarize", "verify":
             guard let prompt = obj["prompt"] as? String, !prompt.isEmpty else {
                 return json(["id": id, "ok": false, "error": "missing_prompt"])
