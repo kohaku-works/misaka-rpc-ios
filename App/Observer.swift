@@ -59,10 +59,19 @@ struct ObserverConfig: Codable {
 
 final class Observer {
     static let shared = Observer()
+    // Serial queue only for lightweight state callbacks (NWPathMonitor).
+    // Probe work and NWConnection callbacks must never run on it: tcpProbe
+    // blocks its caller on a semaphore, so sharing this queue would starve
+    // stateUpdateHandler and make every LAN target time out (build 10 bug).
     private let queue = DispatchQueue(label: "misaka.observer")
+    private let probeQueue = DispatchQueue(label: "misaka.observer.probes",
+                                           attributes: .concurrent)
+    private let connectionQueue = DispatchQueue(label: "misaka.observer.connections",
+                                                attributes: .concurrent)
     private var timer: DispatchSourceTimer?
     private var running = false
     private let lock = NSLock()
+    private let ringLock = NSLock()
     private var pathMonitor: NWPathMonitor?
     private var lastPath: NWPath?
     private(set) var config: ObserverConfig
@@ -115,7 +124,9 @@ final class Observer {
 
     private func startTimer() {
         timer?.cancel()
-        let t = DispatchSource.makeTimerSource(queue: queue)
+        // runProbe blocks until the run finishes (up to 8s); keep that off
+        // the serial state queue so path updates are not starved.
+        let t = DispatchSource.makeTimerSource(queue: probeQueue)
         t.schedule(deadline: .now() + 10,
                    repeating: .seconds(config.intervalSec), leeway: .seconds(30))
         t.setEventHandler { [weak self] in _ = self?.runProbe(profile: "lan_core+internet_core", runId: nil) }
@@ -199,11 +210,14 @@ final class Observer {
         let sem = DispatchSemaphore(value: 0)
         var result: [String: Any] = ["id": target.id, "kind": target.kind]
         var finished = false
+        let finishLock = NSLock()
         let finish: ([String: Any]) -> Void = { extra in
-            if finished { return }
+            finishLock.lock()
+            if finished { finishLock.unlock(); return }
             finished = true
             for (k, v) in extra { result[k] = v }
             result["elapsed_ms"] = Int(Date().timeIntervalSince(started) * 1000)
+            finishLock.unlock()
             conn.cancel()
             sem.signal()
         }
@@ -240,12 +254,19 @@ final class Observer {
                 break
             }
         }
-        conn.start(queue: queue)
+        // Callbacks run on connectionQueue, never on the queue this caller
+        // blocks; otherwise stateUpdateHandler cannot fire before timeout.
+        conn.start(queue: connectionQueue)
         if sem.wait(timeout: .now() + 2) == .timedOut {
+            finishLock.lock()
+            if !finished {
+                finished = true
+                result["state"] = "down"
+                result["error"] = "timeout_2s"
+                result["elapsed_ms"] = Int(Date().timeIntervalSince(started) * 1000)
+            }
+            finishLock.unlock()
             conn.cancel()
-            result["state"] = "down"
-            result["error"] = "timeout_2s"
-            result["elapsed_ms"] = Int(Date().timeIntervalSince(started) * 1000)
         }
         if (result["state"] as? String) == "ok",
            (result["elapsed_ms"] as? Int ?? 0) > 1500 {
@@ -293,7 +314,12 @@ final class Observer {
                                  delegateQueue: nil)
         let sem = DispatchSemaphore(value: 0)
         var result: [String: Any] = ["id": target.id, "kind": target.kind]
+        var finished = false
+        let finishLock = NSLock()
         let task = session.dataTask(with: request) { data, response, error in
+            finishLock.lock()
+            if finished { finishLock.unlock(); return }
+            finished = true
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             result["http_status"] = status
             result["bytes"] = data?.count ?? 0
@@ -313,13 +339,19 @@ final class Observer {
             } else {
                 result["state"] = (200..<400).contains(status) ? "ok" : "degraded"
             }
+            finishLock.unlock()
             sem.signal()
         }
         task.resume()
         if sem.wait(timeout: .now() + 2.5) == .timedOut {
+            finishLock.lock()
+            if !finished {
+                finished = true
+                result["state"] = "down"
+                result["error"] = "timeout"
+            }
+            finishLock.unlock()
             task.cancel()
-            result["state"] = "down"
-            result["error"] = "timeout"
         }
         if let m = delegate.metrics?.transactionMetrics.first {
             func ms(_ a: Date?, _ b: Date?) -> Any {
@@ -375,7 +407,7 @@ final class Observer {
         let slots = DispatchSemaphore(value: 4)
         for target in config.targets {
             group.enter()
-            queue.async {
+            probeQueue.async {
                 slots.wait()
                 let r: [String: Any]
                 switch target.kind {
@@ -474,6 +506,8 @@ final class Observer {
     // MARK: - ring buffer (2000 records / 5MB)
 
     private func appendRing(_ recordIn: [String: Any]) {
+        ringLock.lock()
+        defer { ringLock.unlock() }
         var record = recordIn
         let defaults = UserDefaults.standard
         let seq = defaults.integer(forKey: "observer_seq") + 1
@@ -501,6 +535,8 @@ final class Observer {
     }
 
     func probePull(fromSeq: Int, limit: Int) -> [String: Any] {
+        ringLock.lock()
+        defer { ringLock.unlock() }
         var records: [[String: Any]] = []
         var bytes = 0
         for line in readRingLines() {
@@ -518,6 +554,8 @@ final class Observer {
     }
 
     func probeAck(ackedSeq: Int) -> [String: Any] {
+        ringLock.lock()
+        defer { ringLock.unlock() }
         let kept = readRingLines().filter { line in
             guard let obj = (try? JSONSerialization.jsonObject(with: line))
                     as? [String: Any], let seq = obj["seq"] as? Int else { return false }
