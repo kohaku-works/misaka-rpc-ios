@@ -172,11 +172,50 @@ enum MisakaTaskServer {
         case "ping", "status":
             let state = misaka_task_model_state()
             let name = state == 2 ? "loaded" : (state == 1 ? "present" : "missing")
-            return json(["id": id, "ok": true, "task": task,
-                         "version": "v9-grammar-fix2",
+            var fields: [String: Any] = ["id": id, "ok": true, "task": task,
+                         "version": "v10-observer",
                          "model_state": name, "port": 50060,
                          "upload_received": uploadReceived,
-                         "upload_expected": uploadExpected])
+                         "upload_expected": uploadExpected]
+            for (k, v) in Observer.shared.statusFields() { fields[k] = v }
+            return json(fields)
+        case "observer_enable":
+            let enabled = obj["enabled"] as? Bool ?? false
+            Observer.shared.setEnabled(enabled)
+            return json(["id": id, "ok": true, "task": task,
+                         "observer_enabled": enabled])
+        case "probe_network":
+            // Allowlist-only; request may name a profile, never hosts/URLs.
+            let profile = obj["profile"] as? String ?? "lan_core+internet_core"
+            var result = Observer.shared.runProbe(profile: profile,
+                                                  runId: obj["run_id"] as? String)
+            result["id"] = id
+            result["task"] = task
+            return json(result)
+        case "probe_pull":
+            let fromSeq = (obj["from_seq"] as? NSNumber)?.intValue ?? 0
+            let limit = (obj["limit"] as? NSNumber)?.intValue ?? 50
+            var result = Observer.shared.probePull(fromSeq: fromSeq, limit: limit)
+            result["id"] = id
+            result["task"] = task
+            return json(result)
+        case "probe_ack":
+            let acked = (obj["acked_seq"] as? NSNumber)?.intValue ?? 0
+            var result = Observer.shared.probeAck(ackedSeq: acked)
+            result["id"] = id
+            result["task"] = task
+            return json(result)
+        case "summary_push":
+            guard let summary = obj["summary"] as? [String: Any] else {
+                return json(["id": id, "ok": false, "error": "missing_summary"])
+            }
+            Observer.shared.pushIndirectSummary(summary)
+            return json(["id": id, "ok": true, "task": task])
+        case "notify_local":
+            // Auxiliary only. Fixed text; no caller-supplied body.
+            Observer.shared.notifyLocal(key: "manual", title: "Sisters observer",
+                                        body: "Observer check requested")
+            return json(["id": id, "ok": true, "task": task])
         case "upload_begin":
             return uploadBegin(id: id, obj: obj)
         case "upload_chunk":
@@ -224,7 +263,7 @@ enum MisakaTaskServer {
             misaka_task_free_string(cstr)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return json(["id": id, "ok": true, "task": task,
-                         "version": "v9-grammar-fix2",
+                         "version": "v10-observer",
                          "grammar_applied": grammar != nil && !(grammar!.isEmpty),
                          "text": text, "elapsed_ms": ms])
         default:

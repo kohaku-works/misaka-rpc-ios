@@ -19,6 +19,13 @@ One JSON object per line, English + structured format. No chat UI.
 Tasks: `ping`, `status`, `generate`, `classify`, `extract`, `summarize`, `verify`
 (the latter five all run inference on `prompt` as given).
 
+v10 observer tasks (default off; enable per device): `observer_enable`
+(`{"enabled":true}`), `probe_network` (allowlist-only LAN/internet probes,
+profile name only), `probe_pull` / `probe_ack` (ring buffer retrieval),
+`summary_push` (indirect node summary), `notify_local` (fixed-text local
+notification). Allowlist defaults are in `App/Observer.swift` and can be
+overridden via `Documents/observer_config.json`.
+
 Response:
 
 ```json
