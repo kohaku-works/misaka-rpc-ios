@@ -402,6 +402,7 @@ final class Observer {
 
         // Max 4 concurrent, each target capped at 2s, whole run under 8s.
         var results: [[String: Any]] = []
+        var collectionClosed = false
         let resultsLock = NSLock()
         let group = DispatchGroup()
         let slots = DispatchSemaphore(value: 4)
@@ -415,16 +416,33 @@ final class Observer {
                 case "https": r = self.httpsProbe(target)
                 default: r = self.tcpProbe(target)
                 }
-                resultsLock.lock(); results.append(r); resultsLock.unlock()
+                // After the 8s deadline the collection is closed under the
+                // same lock, so a late probe (e.g. blocking getaddrinfo)
+                // discards its result instead of racing the snapshot below.
+                resultsLock.lock()
+                if !collectionClosed { results.append(r) }
+                resultsLock.unlock()
                 slots.signal()
                 group.leave()
             }
         }
-        _ = group.wait(timeout: .now() + 8)
-        results.sort { ($0["id"] as? String ?? "") < ($1["id"] as? String ?? "") }
-        record["targets"] = results
+        let waitResult = group.wait(timeout: .now() + 8)
+        // Snapshot under the lock; sorting/reading the shared array after a
+        // timeout without the lock raced late appends (build 11 bug).
+        resultsLock.lock()
+        collectionClosed = true
+        var collectedResults = results
+        resultsLock.unlock()
+        collectedResults.sort {
+            ($0["id"] as? String ?? "") < ($1["id"] as? String ?? "")
+        }
+        record["targets"] = collectedResults
+        record["expected_target_count"] = config.targets.count
+        record["collected_target_count"] = collectedResults.count
+        record["probe_timed_out"] = waitResult == .timedOut
         record["elapsed_ms"] = Int(Date().timeIntervalSince(started) * 1000)
-        record["classification"] = classify(results)
+        record["classification"] = classify(collectedResults,
+                                            expectedCount: config.targets.count)
         if let summary = indirectSummary, let at = indirectReceivedAt {
             let age = Int(Date().timeIntervalSince(at))
             record["indirect_summary"] = summary
@@ -433,14 +451,20 @@ final class Observer {
         }
         appendRing(record)
         lastRunAt = started
-        let okCount = results.filter { ($0["state"] as? String) == "ok" }.count
-        lastSummaryText = "observer: \(okCount)/\(results.count) ok, "
+        let okCount = collectedResults.filter {
+            ($0["state"] as? String) == "ok"
+        }.count
+        lastSummaryText = "observer: \(okCount)/\(collectedResults.count) ok, "
             + "\(record["classification"] as? String ?? "?")"
-        updateFailureStreaks(results)
+        updateFailureStreaks(collectedResults)
         return ["ok": true, "state": "done", "record": record]
     }
 
-    private func classify(_ results: [[String: Any]]) -> String {
+    private func classify(_ results: [[String: Any]],
+                          expectedCount: Int? = nil) -> String {
+        // An empty result set is a failed probe, never all_ok (build 11
+        // recorded targets=[] with classification all_ok).
+        if results.isEmpty { return "probe_empty" }
         func state(_ id: String) -> String {
             results.first { ($0["id"] as? String) == id }?["state"] as? String ?? "unknown"
         }
@@ -453,8 +477,14 @@ final class Observer {
         }
         let downIds = results.filter { ($0["state"] as? String) == "down" }
             .compactMap { $0["id"] as? String }
-        if downIds.isEmpty { return "all_ok" }
-        return "target_down:" + downIds.joined(separator: ",")
+        if !downIds.isEmpty {
+            return "target_down:" + downIds.joined(separator: ",")
+        }
+        // Timed out before every target reported: not all_ok either.
+        if let expectedCount, results.count < expectedCount {
+            return "probe_incomplete"
+        }
+        return "all_ok"
     }
 
     private func updateFailureStreaks(_ results: [[String: Any]]) {
