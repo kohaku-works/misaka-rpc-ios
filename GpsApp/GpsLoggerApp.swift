@@ -1,5 +1,17 @@
 import SwiftUI
 import CoreLocation
+import WebKit
+
+struct CommanderView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView()
+        if let url = URL(string: "https://desktop-htj1s45.tail920d2f.ts.net:18767/") {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
 
 // GPS logger for the Uber commander.
 // Records location every ~10s while running, batches points, and POSTs them
@@ -99,18 +111,23 @@ struct ContentView: View {
     @StateObject private var logger = LocationLogger()
 
     var body: some View {
-        VStack(spacing: 24) {
-            Text("GPS記録").font(.title)
-            Text(logger.status)
-            Text("送信済み \(logger.sentCount)点 / 待ち \(logger.queuedCount)点")
-            HStack(spacing: 16) {
-                Button("開始") { logger.start() }
-                    .buttonStyle(.borderedProminent)
-                Button("停止") { logger.stop() }
-                    .buttonStyle(.bordered)
+        TabView {
+            CommanderView()
+                .tabItem { Label("司令塔", systemImage: "gauge") }
+            VStack(spacing: 24) {
+                Text("GPS記録").font(.title)
+                Text(logger.status)
+                Text("送信済み \(logger.sentCount)点 / 待ち \(logger.queuedCount)点")
+                HStack(spacing: 16) {
+                    Button("開始") { logger.start() }
+                        .buttonStyle(.borderedProminent)
+                    Button("停止") { logger.stop() }
+                        .buttonStyle(.bordered)
+                }
             }
+            .padding()
+            .tabItem { Label("記録", systemImage: "location") }
         }
-        .padding()
     }
 }
 
