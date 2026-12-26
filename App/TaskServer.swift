@@ -173,7 +173,7 @@ enum MisakaTaskServer {
             let state = misaka_task_model_state()
             let name = state == 2 ? "loaded" : (state == 1 ? "present" : "missing")
             var fields: [String: Any] = ["id": id, "ok": true, "task": task,
-                         "version": "v11-websearch",
+                         "version": "v12-pickup",
                          "model_state": name, "port": 50060,
                          "upload_received": uploadReceived,
                          "upload_expected": uploadExpected]
@@ -238,7 +238,20 @@ enum MisakaTaskServer {
             var result = WebSearchProbe.run(query: query, engine: engine)
             result["id"] = id
             result["task"] = task
-            result["version"] = "v11-websearch"
+            result["version"] = "v12-pickup"
+            return json(result)
+        case "pick_up":
+            guard let candidates = obj["candidates"] as? [[String: Any]],
+                  !candidates.isEmpty, candidates.count <= 50 else {
+                return json(["id": id, "ok": false,
+                             "error": "missing_candidates"])
+            }
+            let facility = obj["facility"] as? String ?? ""
+            let top = (obj["top"] as? NSNumber)?.intValue ?? 5
+            var result = PickUp.run(facility: facility,
+                                    candidates: candidates, top: top)
+            result["id"] = id
+            result["task"] = task
             return json(result)
         case "generate", "classify", "extract", "summarize", "verify":
             guard let prompt = obj["prompt"] as? String, !prompt.isEmpty else {
@@ -274,7 +287,7 @@ enum MisakaTaskServer {
             misaka_task_free_string(cstr)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return json(["id": id, "ok": true, "task": task,
-                         "version": "v11-websearch",
+                         "version": "v12-pickup",
                          "grammar_applied": grammar != nil && !(grammar!.isEmpty),
                          "text": text, "elapsed_ms": ms])
         default:
