@@ -24,7 +24,15 @@ struct CommanderView: UIViewRepresentable {
         // タブを開くたび／再読み込みボタンで最新の司令塔を取り直す。
         if context.coordinator.lastReloadID != reloadID {
             context.coordinator.lastReloadID = reloadID
-            uiView.reload()
+            // 初回読み込み中に reload() すると読み込みが止まって白画面になるため、
+            // まだ何も表示していない時は読み込み直す。
+            if uiView.url == nil {
+                if let url = URL(string: "https://desktop-htj1s45.tail920d2f.ts.net:18767/") {
+                    uiView.load(URLRequest(url: url))
+                }
+            } else {
+                uiView.reload()
+            }
         }
     }
 }
