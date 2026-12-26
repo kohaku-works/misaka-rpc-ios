@@ -35,18 +35,22 @@ targets:
     platform: iOS
     deploymentTarget: "16.0"
     sources: [GpsApp]
+    info:
+      path: GpsApp/Info.plist
+      properties:
+        UILaunchStoryboardName: ""
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        NSLocationAlwaysAndWhenInUseUsageDescription: "配達の走行記録のため位置を使います"
+        NSLocationWhenInUseUsageDescription: "配達の走行記録のため位置を使います"
+        UIBackgroundModes: [location]
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: works.kohaku.gpslogger
         CODE_SIGNING_ALLOWED: NO
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_UILaunchStoryboardName: ""
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
-        INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription: "配達の走行記録のため位置を使います"
-        INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "配達の走行記録のため位置を使います"
-        INFOPLIST_KEY_UIBackgroundModes: location
-        MARKETING_VERSION: "1.1"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "3"
         TARGETED_DEVICE_FAMILY: "1"
-        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: YES
