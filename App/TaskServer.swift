@@ -173,7 +173,7 @@ enum MisakaTaskServer {
             let state = misaka_task_model_state()
             let name = state == 2 ? "loaded" : (state == 1 ? "present" : "missing")
             var fields: [String: Any] = ["id": id, "ok": true, "task": task,
-                         "version": "v10-observer",
+                         "version": "v11-websearch",
                          "model_state": name, "port": 50060,
                          "upload_received": uploadReceived,
                          "upload_expected": uploadExpected]
@@ -229,6 +229,17 @@ enum MisakaTaskServer {
                          "uploading": uploadHandle != nil,
                          "received": uploadReceived,
                          "expected": uploadExpected])
+        case "web_search":
+            guard let query = obj["query"] as? String, !query.isEmpty,
+                  query.count <= 500 else {
+                return json(["id": id, "ok": false, "error": "missing_query"])
+            }
+            let engine = obj["engine"] as? String ?? "bing"
+            var result = WebSearchProbe.run(query: query, engine: engine)
+            result["id"] = id
+            result["task"] = task
+            result["version"] = "v11-websearch"
+            return json(result)
         case "generate", "classify", "extract", "summarize", "verify":
             guard let prompt = obj["prompt"] as? String, !prompt.isEmpty else {
                 return json(["id": id, "ok": false, "error": "missing_prompt"])
@@ -263,7 +274,7 @@ enum MisakaTaskServer {
             misaka_task_free_string(cstr)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return json(["id": id, "ok": true, "task": task,
-                         "version": "v10-observer",
+                         "version": "v11-websearch",
                          "grammar_applied": grammar != nil && !(grammar!.isEmpty),
                          "text": text, "elapsed_ms": ms])
         default:
