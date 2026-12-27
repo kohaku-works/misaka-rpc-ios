@@ -13,7 +13,7 @@ struct CommanderView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let webView = WKWebView()
-        if let url = URL(string: "https://desktop-htj1s45.tail920d2f.ts.net:18767/") {
+        if let url = URL(string: "https://desktop-lv377pi.tail920d2f.ts.net:18767/") {
             webView.load(URLRequest(url: url))
         }
         context.coordinator.lastReloadID = reloadID
@@ -27,7 +27,7 @@ struct CommanderView: UIViewRepresentable {
             // 初回読み込み中に reload() すると読み込みが止まって白画面になるため、
             // まだ何も表示していない時は読み込み直す。
             if uiView.url == nil {
-                if let url = URL(string: "https://desktop-htj1s45.tail920d2f.ts.net:18767/") {
+                if let url = URL(string: "https://desktop-lv377pi.tail920d2f.ts.net:18767/") {
                     uiView.load(URLRequest(url: url))
                 }
             } else {
@@ -51,7 +51,7 @@ final class LocationLogger: NSObject, ObservableObject, CLLocationManagerDelegat
     private var lastRecorded = Date.distantPast
     private var isFlushing = false
     private var wantsRecording = false
-    private let endpoint = URL(string: "https://desktop-htj1s45.tail920d2f.ts.net:18767/points")!
+    private let endpoint = URL(string: "https://desktop-lv377pi.tail920d2f.ts.net:18767/points")!
     private let queueURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return dir.appendingPathComponent("points_queue.json")
