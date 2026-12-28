@@ -178,12 +178,11 @@ final class NodeController: ObservableObject {
                 "auto_join": .bool(false),
                 "publish": .bool(false),
                 "node_name": .string(nodeName),
-                "disable_iroh_relays": .bool(false),
+                "disable_iroh_relays": .bool(true),
                 "enumerate_host": .bool(true),
             ]),
             "storage": .object([
                 "isolated_config": .bool(true),
-                "state_dir": .string(stateDir),
             ]),
             "startup_timeout": .object(["secs": .number(120), "nanos": .number(0)]),
         ]
