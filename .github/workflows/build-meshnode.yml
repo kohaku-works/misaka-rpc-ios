@@ -96,13 +96,13 @@ jobs:
           sub(mod,
               '#[cfg(all(\n'
               '    any(target_os = "linux", target_os = "windows", target_os = "macos"),\n'
-              '    any(feature = "skippy-devices", feature = "synthetic-runtime", test)\n'
+              '    any(feature = "skippy-devices", test)\n'
               '))]\n'
               'fn apply_cpu_only_runtime_budget(',
               ios_fn.lstrip('\n') +
               '#[cfg(all(\n'
               '    any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"),\n'
-              '    any(feature = "skippy-devices", feature = "synthetic-runtime", test)\n'
+              '    any(feature = "skippy-devices", test)\n'
               '))]\n'
               'fn apply_cpu_only_runtime_budget(',
               1)
