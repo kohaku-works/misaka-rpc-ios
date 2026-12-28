@@ -54,11 +54,13 @@ struct RemoteConfig: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         autostart = try c.decodeIfPresent(Bool.self, forKey: .autostart) ?? true
-        model = (try c.decodeIfPresent(String.self, forKey: .model))
-            ?? (try c.decodeIfPresent(String.self, forKey: .modelRef)) ?? ""
-        inviteToken = (try c.decodeIfPresent(String.self, forKey: .inviteToken))
-            ?? (try c.decodeIfPresent(String.self, forKey: .token))
-            ?? (try c.decodeIfPresent(String.self, forKey: .joinToken)) ?? ""
+        let modelValue = try c.decodeIfPresent(String.self, forKey: .model)
+        let modelRefValue = try c.decodeIfPresent(String.self, forKey: .modelRef)
+        model = modelValue ?? modelRefValue ?? ""
+        let inviteValue = try c.decodeIfPresent(String.self, forKey: .inviteToken)
+        let tokenValue = try c.decodeIfPresent(String.self, forKey: .token)
+        let joinTokenValue = try c.decodeIfPresent(String.self, forKey: .joinToken)
+        inviteToken = inviteValue ?? tokenValue ?? joinTokenValue ?? ""
         maxVramGB = try c.decodeIfPresent(Double.self, forKey: .maxVramGB)
         nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName)
     }
