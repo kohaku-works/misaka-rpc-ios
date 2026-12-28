@@ -28,3 +28,5 @@ targets:
     dependencies:
       - package: MeshLLM
         product: MeshLLM
+      - framework: Network.framework
+      - sdk: libresolv.tbd
