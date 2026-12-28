@@ -1,0 +1,32 @@
+name: build-meshnode-ipa
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'MeshNode/**'
+      - '.github/workflows/build-meshnode.yml'
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode
+        run: xcodebuild -version && swift --version
+      - name: Build unsigned IPA
+        working-directory: MeshNode
+        run: |
+          brew install xcodegen || true
+          xcodegen generate
+          xcodebuild -resolvePackageDependencies -project MeshNode.xcodeproj -scheme MeshNode
+          xcodebuild -project MeshNode.xcodeproj -scheme MeshNode -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -derivedDataPath dd build
+          mkdir -p Payload
+          cp -R dd/Build/Products/Release-iphoneos/MeshNode.app Payload/
+          ls -lh Payload/MeshNode.app
+          du -sh Payload/MeshNode.app
+          zip -r MeshNode-unsigned.ipa Payload
+          ls -lh MeshNode-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeshNode-unsigned-ipa
+          path: MeshNode/MeshNode-unsigned.ipa
