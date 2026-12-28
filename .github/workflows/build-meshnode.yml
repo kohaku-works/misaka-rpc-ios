@@ -1,4 +1,22 @@
 name: build-meshnode-ipa
+# B: static-link build (2026-12-29).
+#
+# No iOS native runtime is published upstream, and the loose-dylib bundle
+# cannot survive Sideloadly re-signing (manifest SHA-256 vs code signature).
+# So this workflow builds mesh-llm-ffi for aarch64-apple-ios with the
+# dynamic-runtime features removed: skippy-ffi then links the patched
+# llama.cpp static archives directly into libmeshllm_ffi.a, which is
+# packaged as a local MeshLLMFFI.xcframework and consumed by MeshNode via
+# the local Swift package in mesh-llm-src (its Package.swift prefers a
+# local XCFramework at mesh/sdk/swift/Generated/ when present).
+# No manifest, no dlopen, no loose dylibs: the whole thing is one static
+# archive inside the app binary, signed once by Sideloadly like any app.
+#
+# Version pinning: mesh-llm v0.81.0 resolves skippy from branch main at
+# commit d572c391 (Cargo.lock). The llama.cpp archives must come from that
+# same skippy tree (its prepare-llama.sh pins llama.cpp 918fe468 plus the
+# skippy patch set the Rust crates were built against), NOT from the
+# v0.80.13 runtime-distribution tag, whose patch set is older.
 on:
   workflow_dispatch:
   push:
@@ -8,126 +26,270 @@ on:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Show Xcode
-        run: xcodebuild -version && swift --version
-      - name: Checkout skippy v0.80.13
+        run: xcodebuild -version && swift --version && cmake --version
+      - name: Checkout mesh-llm v0.81.0
+        uses: actions/checkout@v4
+        with:
+          repository: Mesh-LLM/mesh-llm
+          ref: v0.81.0
+          path: mesh-llm-src
+      - name: Checkout skippy at the mesh-llm Cargo.lock pin
         uses: actions/checkout@v4
         with:
           repository: Mesh-LLM/skippy
-          ref: v0.80.13
+          ref: d572c391bac03f104124f96bc63a3f8933af6add
           path: skippy-src
-      - name: Prepare patched llama.cpp
-        working-directory: skippy-src
-        run: bash scripts/prepare-llama.sh
-      - name: Build iOS arm64 native runtime (CPU)
+      - name: Apply static-link and iOS capacity patches
         run: |
           set -euo pipefail
-          cmake -S skippy-src/.deps/llama.cpp -B rt-build -G Ninja \
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          def sub(path, old, new, count):
+              p = pathlib.Path(path)
+              s = p.read_text()
+              n = s.count(old)
+              if n != count:
+                  sys.exit(f"{path}: expected {count} occurrence(s) of {old!r}, found {n}")
+              p.write_text(s.replace(old, new))
+              print(f"patched {path}: {old!r} x{count}")
+
+          # 1. Drop the dynamic-runtime features so skippy-ffi takes its
+          #    static_bindings + static archive link path.
+          sub("mesh-llm-src/Cargo.toml",
+              ', features = ["dynamic-native-runtime"] }', ' }', 4)
+          sub("mesh-llm-src/Cargo.toml",
+              'default-features = false, features = ["dynamic-runtime"]',
+              'default-features = false', 1)
+          sub("mesh-llm-src/mesh/crates/mesh-llm-sdk/Cargo.toml",
+              '    "mesh-llm-embedded-runtime/dynamic-native-runtime",\n', '', 1)
+
+          # 2. iOS capacity: upstream has no iOS branch, so the survey
+          #    credits 0 bytes and the node is excluded as missing_vram.
+          #    Credit os_proc_available_memory() (jetsam headroom), scaled
+          #    by 4/3 to undo the 75% factor in
+          #    apply_cpu_only_runtime_budget, so the credited budget equals
+          #    the available headroom; config max_vram_gb (1.8-2.0) caps it.
+          mod = "mesh-llm-src/mesh/crates/mesh-llm-system/src/hardware/mod.rs"
+          ios_fn = '''
+          // iOS: credit only memory the process may still allocate before jetsam.
+          // os_proc_available_memory() is that headroom; physicalMemory would
+          // overstate it and get the app killed while loading layers.
+          #[cfg(all(target_os = "ios", any(feature = "skippy-devices", test)))]
+          fn read_system_ram_bytes() -> u64 {
+              unsafe extern "C" {
+                  fn os_proc_available_memory() -> usize;
+              }
+              // SAFETY: no arguments, returns available bytes (0 if unknown).
+              let bytes = unsafe { os_proc_available_memory() } as u64;
+              // apply_cpu_only_runtime_budget credits 75% of this figure; undo that
+              // factor so the credited budget equals the available headroom, then
+              // let config max_vram_gb (1.8-2.0) cap it.
+              bytes.saturating_mul(4) / 3
+          }
+
+          '''
+          sub(mod,
+              '#[cfg(all(\n'
+              '    any(target_os = "linux", target_os = "windows", target_os = "macos"),\n'
+              '    any(feature = "skippy-devices", feature = "synthetic-runtime", test)\n'
+              '))]\n'
+              'fn apply_cpu_only_runtime_budget(',
+              ios_fn.lstrip('\n') +
+              '#[cfg(all(\n'
+              '    any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"),\n'
+              '    any(feature = "skippy-devices", feature = "synthetic-runtime", test)\n'
+              '))]\n'
+              'fn apply_cpu_only_runtime_budget(',
+              1)
+          sub(mod,
+              '#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]\n'
+              '    {\n        read_system_ram_bytes()\n    }',
+              '#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"))]\n'
+              '    {\n        read_system_ram_bytes()\n    }',
+              1)
+          sub(mod,
+              '#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]',
+              '#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios")))]',
+              1)
+          sub(mod,
+              '#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]\n'
+              '            apply_cpu_only_runtime_budget(survey, metrics, system_ram);',
+              '#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"))]\n'
+              '            apply_cpu_only_runtime_budget(survey, metrics, system_ram);',
+              1)
+          sub(mod,
+              '#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]\n'
+              '        apply_cpu_only_runtime_budget(survey, metrics, system_ram);',
+              '#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"))]\n'
+              '        apply_cpu_only_runtime_budget(survey, metrics, system_ram);',
+              1)
+          print("all patches applied")
+          PYEOF
+          # Fail loudly if any dynamic-runtime feature survived.
+          if grep -rn 'dynamic-native-runtime\|dynamic-runtime' \
+               mesh-llm-src/Cargo.toml \
+               mesh-llm-src/mesh/crates/mesh-llm-sdk/Cargo.toml; then
+            echo "dynamic-runtime feature still present"; exit 1
+          fi
+          grep -c 'target_os = "ios"' \
+            mesh-llm-src/mesh/crates/mesh-llm-system/src/hardware/mod.rs
+      - name: Prepare patched llama.cpp and whisper.cpp
+        working-directory: skippy-src
+        run: |
+          bash scripts/prepare-llama.sh
+          bash scripts/prepare-whisper.sh
+          ls .deps/llama.cpp/CMakeLists.txt .deps/whisper.cpp/CMakeLists.txt
+      - name: Build iOS arm64 static llama archives (CPU, apple-a12)
+        run: |
+          set -euo pipefail
+          # Flags mirror skippy scripts/build-llama.sh (static ABI mode),
+          # plus the iOS cross-compile settings. GGML_BACKEND_DL=OFF is
+          # required: with DL on, ggml-cpu becomes a separate dylib that
+          # the static link path cannot load on iOS.
+          cmake -S skippy-src/.deps/llama.cpp -B rt-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
-            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_C_FLAGS="-mcpu=apple-a12" \
+            -DCMAKE_CXX_FLAGS="-mcpu=apple-a12" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_BACKEND_DL=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ARM_ARCH=armv8.2-a \
             -DGGML_METAL=OFF \
             -DGGML_BLAS=OFF \
             -DGGML_OPENMP=OFF \
-            -DGGML_BACKEND_DL=ON \
+            -DGGML_CCACHE=OFF \
+            -DLLAMA_OPENSSL=OFF \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_COMMON=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_TOOLS=OFF \
             -DLLAMA_BUILD_SERVER=OFF \
-            -DCMAKE_INSTALL_RPATH='@loader_path' \
-            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
-          cmake --build rt-build -j 4
-          find rt-build -name '*.dylib' -print
-      - name: Stage native runtime bundle
+            -DLLAMA_BUILD_APP=OFF \
+            -DMTMD_VIDEO=OFF \
+            -DSKIPPY_WHISPER_SOURCE_DIR="$GITHUB_WORKSPACE/skippy-src/.deps/whisper.cpp"
+          cmake --build rt-build --parallel 4 \
+            --target llama mtmd ggml ggml-base ggml-cpu
+          find rt-build -name '*.a' -print
+          # Every archive skippy-ffi's static link path expects.
+          for a in src/libllama.a common/libllama-common.a \
+                   common/libllama-common-base.a tools/mtmd/libmtmd.a \
+                   vendor/hash/libvendor-hash.a whisper/src/libwhisper.a \
+                   ggml/src/libggml.a ggml/src/libggml-base.a; do
+            test -f "rt-build/$a" || { echo "missing rt-build/$a"; exit 1; }
+          done
+          test -f rt-build/ggml/src/libggml-cpu.a || \
+            test -f rt-build/ggml/src/ggml-cpu/libggml-cpu.a || \
+            { echo "missing libggml-cpu.a"; exit 1; }
+          # A12 gate: iPhone XS is A12; dotprod/i8mm instructions SIGILL.
+          CPU_A=$(find rt-build -name 'libggml-cpu.a' | head -1)
+          if otool -tV "$CPU_A" | grep -E '\b(sdot|udot|smmla|ummla)\b'; then
+            echo "A12-incompatible instructions in $CPU_A"; exit 1
+          fi
+          echo "A12 gate passed for $CPU_A"
+      - name: Build mesh-llm-ffi aarch64-apple-ios (static)
+        env:
+          LLAMA_STAGE_BUILD_DIR: ${{ github.workspace }}/rt-build
+          # Default backend for apple targets is metal; we built CPU only.
+          LLAMA_STAGE_BACKEND: cpu
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          RUSTFLAGS: "-C target-cpu=apple-a12"
         run: |
           set -euo pipefail
-          RT_ID=skippy-0.80.13-ios-aarch64-cpu
-          RT_DIR="MeshNode/native-runtimes/$RT_ID"
-          mkdir -p "$RT_DIR/lib"
-          for f in $(find rt-build -name 'lib*.dylib' ! -type l); do
-            base="$(basename "$f")"
-            case "$base" in
-              libllama*.dylib|libggml*.dylib|libmtmd*.dylib|libcommon*.dylib)
-                cp "$f" "$RT_DIR/lib/$base" ;;
-            esac
-          done
-          ls -lh "$RT_DIR/lib"
-          test -f "$RT_DIR/lib/libllama.dylib"
-          for f in "$RT_DIR"/lib/*.dylib; do
-            base="$(basename "$f")"
-            install_name_tool -id "@loader_path/$base" "$f" || true
-            otool -L "$f" | awk 'NR>1 {print $1}' | while read -r dep; do
-              depbase="$(basename "$dep")"
-              if [ -f "$RT_DIR/lib/$depbase" ] && [ "$dep" != "@loader_path/$depbase" ]; then
-                install_name_tool -change "$dep" "@loader_path/$depbase" "$f" || true
-              fi
-            done
-            install_name_tool -add_rpath '@loader_path' "$f" 2>/dev/null || true
-            codesign --force --sign - "$f" || true
-            otool -L "$f"
-          done
-          python3 - "$RT_DIR" "$RT_ID" <<'PYEOF'
-          import hashlib, json, os, sys
-          rt_dir, rt_id = sys.argv[1], sys.argv[2]
-          libs = sorted("lib/" + n for n in os.listdir(os.path.join(rt_dir, "lib"))
-                        if n.endswith(".dylib"))
-          files = {}
-          for rel in libs:
-              with open(os.path.join(rt_dir, rel), "rb") as fh:
-                  files[rel] = hashlib.sha256(fh.read()).hexdigest()
-          manifest = {
-              "schema_version": 2,
-              "runtime": {
-                  "id": rt_id,
-                  "release_version": "0.80.13",
-                  "skippy_abi": "0.1.91",
-                  "platform": {"os": "ios", "arch": "aarch64",
-                               "target": "aarch64-apple-ios",
-                               "min_glibc": None},
-                  "backend": {"kind": "cpu"},
-                  "rank": 0,
-                  "libraries": libs,
-                  "files": files,
-                  "tools": {},
-                  "url": None, "sha256": None, "signature": None,
-              },
-              "build": {
-                  "platform": "ios",
-                  "backend": "cpu",
-                  "primary_library": "lib/libllama.dylib",
-                  "relocatable_libraries": [],
-                  "library_sha256": files["lib/libllama.dylib"],
-                  "llama_upstream_sha": None,
-                  "llama_patched_sha": None,
-                  "llama_patch_digest": None,
-              },
-          }
-          with open(os.path.join(rt_dir, "manifest.json"), "w") as fh:
-              json.dump(manifest, fh, indent=2)
-          print(json.dumps(manifest, indent=2))
-          PYEOF
+          rustup target add aarch64-apple-ios
+          cd mesh-llm-src
+          cargo build -p mesh-llm-ffi --release \
+            --target aarch64-apple-ios --no-default-features
+          LIB=target/aarch64-apple-ios/release/libmeshllm_ffi.a
+          ls -lh "$LIB"
+          # The skippy symbols must be inside the archive (static link),
+          # not left for a runtime dylib to provide.
+          nm "$LIB" | grep -c ' T _skippy_' || true
+          if otool -tV "$LIB" | grep -E '\b(sdot|udot|smmla|ummla)\b'; then
+            echo "A12-incompatible instructions in $LIB"; exit 1
+          fi
+          echo "A12 gate passed for $LIB"
+      - name: Assemble iOS-only MeshLLMFFI.xcframework
+        run: |
+          set -euo pipefail
+          cd mesh-llm-src
+          LIB="$PWD/target/aarch64-apple-ios/release/libmeshllm_ffi.a"
+          # Regenerate Swift bindings + FFI header/modulemap from the
+          # archive we just built, so UniFFI checksums match by
+          # construction (upstream build-xcframework.sh needs all four
+          # Apple targets; we only need iOS, so assemble manually below).
+          bash mesh/sdk/swift/scripts/generate-swift-bindings.sh "$LIB"
+          FFI_DIR=mesh/sdk/swift/Generated/FFI
+          ls -lh "$FFI_DIR"
+          FW=target/frameworks/ios/MeshLLMFFI.framework
+          rm -rf "$FW"
+          mkdir -p "$FW/Headers" "$FW/Modules"
+          cp "$LIB" "$FW/MeshLLMFFI"
+          cp "$FFI_DIR/MeshLLMFFI.h" "$FW/Headers/MeshLLMFFI.h"
+          cp "$FFI_DIR/MeshLLMFFI.modulemap" "$FW/Modules/module.modulemap"
+          if [ -f mesh/sdk/swift/PrivacyInfo.xcprivacy ]; then
+            cp mesh/sdk/swift/PrivacyInfo.xcprivacy "$FW/PrivacyInfo.xcprivacy"
+          fi
+          # Upstream's generated Info.plist omits CFBundleExecutable,
+          # which fails install with MissingBundleExecutable; include it.
+          cat > "$FW/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>MeshLLMFFI</string>
+              <key>CFBundleIdentifier</key>
+              <string>ai.meshllm.MeshLLMFFI</string>
+              <key>CFBundleName</key>
+              <string>MeshLLMFFI</string>
+              <key>CFBundlePackageType</key>
+              <string>FMWK</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>MinimumOSVersion</key>
+              <string>16.0</string>
+          </dict>
+          </plist>
+          PLIST
+          XCFW=mesh/sdk/swift/Generated/MeshLLMFFI.xcframework
+          rm -rf "$XCFW"
+          xcodebuild -create-xcframework -framework "$FW" -output "$XCFW"
+          find "$XCFW" -type f -print
+          # Package.swift must now see the local XCFramework.
+          test -d "$XCFW"
       - name: Build unsigned IPA
         working-directory: MeshNode
         run: |
+          set -euo pipefail
           brew install xcodegen || true
           xcodegen generate
-          xcodebuild -resolvePackageDependencies -project MeshNode.xcodeproj -scheme MeshNode
-          xcodebuild -project MeshNode.xcodeproj -scheme MeshNode -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -derivedDataPath dd build
+          xcodebuild -resolvePackageDependencies \
+            -project MeshNode.xcodeproj -scheme MeshNode
+          xcodebuild -project MeshNode.xcodeproj -scheme MeshNode \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO -derivedDataPath dd build
           mkdir -p Payload
           cp -R dd/Build/Products/Release-iphoneos/MeshNode.app Payload/
-          cp -R native-runtimes Payload/MeshNode.app/
           ls -lh Payload/MeshNode.app
-          find Payload/MeshNode.app/native-runtimes -type f -print
+          # Static link: no native-runtimes bundle, no loose dylibs.
+          test ! -e Payload/MeshNode.app/native-runtimes
+          find Payload/MeshNode.app -name '*.dylib' -print
           du -sh Payload/MeshNode.app
           zip -r MeshNode-unsigned.ipa Payload
           ls -lh MeshNode-unsigned.ipa
