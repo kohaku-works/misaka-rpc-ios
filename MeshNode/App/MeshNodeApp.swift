@@ -188,6 +188,16 @@ final class NodeController: ObservableObject {
         ]
         Task {
             do {
+                let bundleRuntimeDir = Bundle.main.bundleURL
+                    .appendingPathComponent("native-runtimes")
+                append("installing bundled native runtime from \(bundleRuntimeDir.path)")
+                let installed = try await NativeRuntime.resolve(
+                    NativeRuntimeResolveOptions(
+                        searchDirectories: [bundleRuntimeDir],
+                        allowDownload: false
+                    )
+                )
+                append("native runtime ready id=\(installed.nativeRuntimeId)")
                 append("creating node name=\(nodeName) model=\(model) max_vram=\(maxVramGB)GB")
                 let n = try Node.fromConfig(config)
                 self.node = n
