@@ -1,6 +1,31 @@
 import SwiftUI
 import UIKit
+import Foundation
 import MeshLLM
+
+// MeshNode: serve-only mesh node for iPhone XS units.
+//
+// Config auto-fetch (no manual typing in normal use):
+//   On launch the app looks for a config server on the home LAN first via
+//   Bonjour (_meshnode._tcp), then falls back to fixed LAN / Tailscale
+//   addresses of the desktop and notebook. It GETs /meshnode-config.json,
+//   fills model ref / invite token / capacity claim / node name, and starts
+//   serving automatically when the config says autostart (default true).
+//   Fetching retries while the node is not running, so the config can be
+//   published after the app is already open. The invite token is kept in
+//   memory only and never logged. Manual fields remain as a fallback.
+//
+// Config JSON example:
+//   {
+//     "enabled": true,
+//     "autostart": true,
+//     "model": "hf://meshllm/local-model-a-layers@<40hex>",
+//     "invite_token": "<short-lived invite>",
+//     "max_vram_gb": 2.0,
+//     "node_name": "xs-node"
+//   }
+// node_name gets a per-device suffix appended (or "{device}" replaced),
+// so both XS units can share one config file.
 
 @main
 struct MeshNodeApp: App {
@@ -9,14 +34,128 @@ struct MeshNodeApp: App {
     }
 }
 
+// MARK: - Remote config
+
+struct RemoteConfig: Decodable {
+    var enabled: Bool
+    var autostart: Bool
+    var model: String
+    var inviteToken: String
+    var maxVramGB: Double?
+    var nodeName: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, autostart, model, modelRef = "model_ref"
+        case inviteToken = "invite_token", token, joinToken = "join_token"
+        case maxVramGB = "max_vram_gb", nodeName = "node_name"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        autostart = try c.decodeIfPresent(Bool.self, forKey: .autostart) ?? true
+        model = (try c.decodeIfPresent(String.self, forKey: .model))
+            ?? (try c.decodeIfPresent(String.self, forKey: .modelRef)) ?? ""
+        inviteToken = (try c.decodeIfPresent(String.self, forKey: .inviteToken))
+            ?? (try c.decodeIfPresent(String.self, forKey: .token))
+            ?? (try c.decodeIfPresent(String.self, forKey: .joinToken)) ?? ""
+        maxVramGB = try c.decodeIfPresent(Double.self, forKey: .maxVramGB)
+        nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName)
+    }
+
+    var isUsable: Bool {
+        enabled && !model.trimmingCharacters(in: .whitespaces).isEmpty
+            && !inviteToken.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Stable fingerprint (no token text) to avoid restarting on the same
+    /// config after a failed start.
+    var fingerprint: String {
+        var hash: UInt64 = 5381
+        for byte in (model + "|" + inviteToken + "|" + String(maxVramGB ?? 0)).utf8 {
+            hash = hash &* 33 &+ UInt64(byte)
+        }
+        return String(hash, radix: 16)
+    }
+}
+
+// MARK: - Bonjour discovery (_meshnode._tcp)
+
+final class BonjourFinder: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    private var browser: NetServiceBrowser?
+    private var pending: [NetService] = []
+    private var results: [String] = []
+    private var continuation: CheckedContinuation<[String], Never>?
+    private var finished = false
+    private let lock = NSLock()
+
+    func search(timeout: TimeInterval = 4) async -> [String] {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            continuation = cont
+            results = []
+            pending = []
+            finished = false
+            lock.unlock()
+            let b = NetServiceBrowser()
+            b.delegate = self
+            browser = b
+            b.searchForServices(ofType: "_meshnode._tcp.", inDomain: "local.")
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                self?.finish()
+            }
+        }
+    }
+
+    private func finish() {
+        lock.lock()
+        if finished { lock.unlock(); return }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let found = results
+        lock.unlock()
+        browser?.stop()
+        browser = nil
+        pending.forEach { $0.stop() }
+        pending = []
+        cont?.resume(returning: found)
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        pending.append(service)
+        service.delegate = self
+        service.resolve(withTimeout: 3)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard let host = sender.hostName, sender.port > 0 else { return }
+        let clean = host.hasSuffix(".") ? String(host.dropLast()) : host
+        let base = "http://\(clean):\(sender.port)"
+        lock.lock()
+        if !results.contains(base) { results.append(base) }
+        lock.unlock()
+        finish()
+    }
+
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        // Keep waiting for other services until timeout.
+    }
+}
+
+// MARK: - Node controller
+
 @MainActor
 final class NodeController: ObservableObject {
     @Published var status = "stopped"
     @Published var log = ""
     private var node: Node?
 
+    var isBusy: Bool { status == "running" || status == "starting" }
+
     func append(_ s: String) {
-        log += s + "\n"
+        let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        log += "[\(ts)] \(s)\n"
         if log.count > 20000 { log = String(log.suffix(20000)) }
     }
 
@@ -48,7 +187,7 @@ final class NodeController: ObservableObject {
         ]
         Task {
             do {
-                append("creating node model=\(model) max_vram=\(maxVramGB)GB")
+                append("creating node name=\(nodeName) model=\(model) max_vram=\(maxVramGB)GB")
                 let n = try Node.fromConfig(config)
                 self.node = n
                 try await n.start()
@@ -90,38 +229,74 @@ final class NodeController: ObservableObject {
     }
 }
 
+// MARK: - View
+
 struct ContentView: View {
     @StateObject private var ctl = NodeController()
     @AppStorage("modelRef") private var modelRef = "hf://meshllm/local-model-a-layers@REPLACE_WITH_40HEX_REV"
     @AppStorage("nodeName") private var nodeName = "xs-node"
     @AppStorage("maxVram") private var maxVram = 2.0
+    @AppStorage("autoFetch") private var autoFetch = true
     @State private var token = ""
+    @State private var configStatus = "not fetched yet"
+    @State private var fetching = false
+    @State private var failedFingerprint = ""
+    @State private var finder = BonjourFinder()
+
+    /// Fallback config servers: home LAN first, then Tailscale.
+    /// Desktop 192.168.0.7 / 100.114.210.16, notebook 192.168.0.5 / 100.96.235.84.
+    private let fallbackBases = [
+        "http://192.168.0.7:8765",
+        "http://192.168.0.5:8765",
+        "http://100.114.210.16:8765",
+        "http://100.96.235.84:8765",
+    ]
+
+    private var deviceSuffix: String {
+        if let id = UIDevice.current.identifierForVendor?.uuidString {
+            return String(id.replacingOccurrences(of: "-", with: "").prefix(4)).lowercased()
+        }
+        return "xs"
+    }
+
+    private func resolvedNodeName(_ base: String) -> String {
+        if base.contains("{device}") {
+            return base.replacingOccurrences(of: "{device}", with: deviceSuffix)
+        }
+        if base.hasSuffix("-\(deviceSuffix)") { return base }
+        return "\(base)-\(deviceSuffix)"
+    }
 
     var body: some View {
         NavigationView {
             Form {
                 Section("Node") {
                     HStack { Text("Status"); Spacer(); Text(ctl.status).bold() }
+                    HStack { Text("Config"); Spacer(); Text(configStatus).font(.footnote) }
+                    Toggle("Auto-fetch config on launch", isOn: $autoFetch)
+                    Button(fetching ? "Fetching config..." : "Fetch config & start") {
+                        Task { await fetchAndMaybeStart(force: true) }
+                    }.disabled(fetching || ctl.isBusy)
+                }
+                Section("Settings (auto-filled; manual fallback)") {
                     TextField("Node name", text: $nodeName)
+                        .autocapitalization(.none).disableAutocorrection(true)
                     Stepper(value: $maxVram, in: 0.5...3.5, step: 0.25) {
                         Text("Max VRAM claim: \(maxVram, specifier: "%.2f") GB")
                     }
-                }
-                Section("Model") {
                     TextField("Model ref", text: $modelRef)
                         .autocapitalization(.none).disableAutocorrection(true)
                         .font(.system(.footnote, design: .monospaced))
-                }
-                Section("Invite token (not saved)") {
-                    SecureField("Paste invite token", text: $token)
+                    SecureField("Invite token (not saved)", text: $token)
                         .autocapitalization(.none).disableAutocorrection(true)
                 }
                 Section {
-                    Button("Start serve node") {
+                    Button("Start serve node (manual)") {
                         ctl.start(token: token.trimmingCharacters(in: .whitespacesAndNewlines),
                                   model: modelRef.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  maxVramGB: maxVram, nodeName: nodeName)
-                    }.disabled(ctl.status == "running" || ctl.status == "starting" || token.isEmpty)
+                                  maxVramGB: maxVram,
+                                  nodeName: resolvedNodeName(nodeName.trimmingCharacters(in: .whitespaces)))
+                    }.disabled(ctl.isBusy || token.isEmpty)
                     Button("Refresh status") { ctl.refreshStatus() }
                     Button("Stop", role: .destructive) { ctl.stop() }
                 }
@@ -131,12 +306,123 @@ struct ContentView: View {
                         .textSelection(.enabled)
                 }
                 Section("Notes") {
-                    Text("Keep this app in the foreground, screen on, and charging while serving. The invite token is kept in memory only.")
+                    Text("Normal use: just open this app and keep it in the foreground, screen on, charging. Config (model, invite, capacity, name) is fetched from the home LAN / Tailscale config server automatically. The invite token is kept in memory only.")
                         .font(.footnote)
                 }
             }
             .navigationTitle("MeshNode")
         }
         .navigationViewStyle(.stack)
+        .task { await autoLoop() }
+    }
+
+    // MARK: Auto fetch loop
+
+    private func autoLoop() async {
+        guard autoFetch else { return }
+        ctl.append("auto-fetch: looking for config server (Bonjour _meshnode._tcp + LAN/Tailscale fallback)")
+        while !Task.isCancelled {
+            if ctl.isBusy {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                continue
+            }
+            let started = await fetchAndMaybeStart(force: false)
+            if started {
+                // Wait until running or error before deciding to retry.
+                var waited = 0
+                while ctl.status == "starting" && waited < 180 && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    waited += 2
+                }
+                if ctl.status == "running" {
+                    ctl.append("auto-fetch: node running, config polling paused")
+                }
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        }
+    }
+
+    /// Returns true if a start was initiated.
+    @discardableResult
+    private func fetchAndMaybeStart(force: Bool) async -> Bool {
+        if fetching || ctl.isBusy { return false }
+        fetching = true
+        defer { fetching = false }
+
+        var bases = await finder.search(timeout: 4)
+        if !bases.isEmpty {
+            ctl.append("bonjour: found \(bases.joined(separator: ", "))")
+        }
+        for b in fallbackBases where !bases.contains(b) { bases.append(b) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = 3
+        sessionConfig.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: sessionConfig)
+
+        for base in bases {
+            guard let url = URL(string: base + "/meshnode-config.json") else { continue }
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            req.setValue("MeshNode-iOS", forHTTPHeaderField: "User-Agent")
+            req.setValue(deviceSuffix, forHTTPHeaderField: "X-MeshNode-Device")
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else { continue }
+                if http.statusCode != 200 {
+                    ctl.append("config \(base): HTTP \(http.statusCode)")
+                    continue
+                }
+                let cfg = try JSONDecoder().decode(RemoteConfig.self, from: data)
+                guard cfg.isUsable else {
+                    ctl.append("config \(base): disabled or incomplete, trying next")
+                    continue
+                }
+                apply(cfg, source: base)
+                if !cfg.autostart && !force {
+                    ctl.append("config applied; autostart=false, waiting for manual start")
+                    return false
+                }
+                if !force && cfg.fingerprint == failedFingerprint {
+                    ctl.append("config unchanged since last failed start; waiting for new config")
+                    return false
+                }
+                let name = resolvedNodeName(nodeName)
+                ctl.append("config applied from \(base); starting as \(name)")
+                ctl.start(token: token, model: modelRef, maxVramGB: maxVram, nodeName: name)
+                // Remember fingerprint; cleared if the node reaches running.
+                let fp = cfg.fingerprint
+                Task {
+                    var waited = 0
+                    while ctl.status == "starting" && waited < 180 {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        waited += 2
+                    }
+                    if ctl.status == "error" {
+                        failedFingerprint = fp
+                    } else if ctl.status == "running" {
+                        failedFingerprint = ""
+                    }
+                }
+                return true
+            } catch {
+                ctl.append("config \(base): \(error.localizedDescription)")
+                continue
+            }
+        }
+        configStatus = "no config server reachable; retrying"
+        return false
+    }
+
+    private func apply(_ cfg: RemoteConfig, source: String) {
+        modelRef = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        token = cfg.inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let v = cfg.maxVramGB { maxVram = min(3.5, max(0.5, v)) }
+        if let n = cfg.nodeName, !n.trimmingCharacters(in: .whitespaces).isEmpty {
+            nodeName = n.trimmingCharacters(in: .whitespaces)
+        }
+        let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        configStatus = "fetched \(ts) from \(source)"
+        ctl.append("config fetched from \(source): model=\(modelRef) max_vram=\(maxVram)GB name=\(resolvedNodeName(nodeName)) token=(\(token.count) chars, hidden)")
     }
 }

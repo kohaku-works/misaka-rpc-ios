@@ -22,8 +22,8 @@ targets:
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Mesh layer-split node on the local network
         INFOPLIST_KEY_UIFileSharingEnabled: YES
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-        MARKETING_VERSION: "0.1"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2"
+        CURRENT_PROJECT_VERSION: "2"
         TARGETED_DEVICE_FAMILY: "1,2"
     dependencies:
       - package: MeshLLM
@@ -46,5 +46,26 @@ targets:
               /usr/libexec/PlistBuddy -c "Add :CFBundleInfoDictionaryVersion string 6.0" "$plist" 2>/dev/null || true
               echo "Patched $plist"
               /usr/libexec/PlistBuddy -c "Print" "$plist"
+            fi
+          done
+      - name: Add Bonjour and local-network ATS to Info.plist
+        script: |
+          # Config auto-fetch: Bonjour browsing (_meshnode._tcp) requires
+          # NSBonjourServices, and plain HTTP to LAN/Tailscale config servers
+          # requires NSAllowsLocalNetworking. GENERATE_INFOPLIST_FILE cannot
+          # express array/dict keys, so patch the built Info.plist directly.
+          for plist in \
+            "$TARGET_BUILD_DIR/$WRAPPER_NAME/Info.plist" \
+            "$BUILT_PRODUCTS_DIR/$WRAPPER_NAME/Info.plist"; do
+            if [ -f "$plist" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _meshnode._tcp" "$plist"
+              /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$plist"
+              echo "Patched $plist for Bonjour/local HTTP"
+              /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$plist"
+              /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "$plist"
             fi
           done
