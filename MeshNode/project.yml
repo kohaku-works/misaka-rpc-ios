@@ -30,3 +30,21 @@ targets:
         product: MeshLLM
       - sdk: Network.framework
       - sdk: libresolv.tbd
+    postBuildScripts:
+      - name: Fix MeshLLMFFI Info.plist
+        script: |
+          # Upstream MeshLLMFFI.xcframework Info.plist lacks CFBundleExecutable,
+          # which makes install fail with MissingBundleExecutable. Patch the
+          # embedded copy after the embed phase.
+          for plist in \
+            "$TARGET_BUILD_DIR/$WRAPPER_NAME/Frameworks/MeshLLMFFI.framework/Info.plist" \
+            "$BUILT_PRODUCTS_DIR/$WRAPPER_NAME/Frameworks/MeshLLMFFI.framework/Info.plist"; do
+            if [ -f "$plist" ]; then
+              /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string MeshLLMFFI" "$plist" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable MeshLLMFFI" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :CFBundleInfoDictionaryVersion string 6.0" "$plist" 2>/dev/null || true
+              echo "Patched $plist"
+              /usr/libexec/PlistBuddy -c "Print" "$plist"
+            fi
+          done
