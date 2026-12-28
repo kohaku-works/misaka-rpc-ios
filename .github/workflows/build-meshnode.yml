@@ -178,8 +178,13 @@ jobs:
             -DLLAMA_BUILD_APP=OFF \
             -DMTMD_VIDEO=OFF \
             -DSKIPPY_WHISPER_SOURCE_DIR="$GITHUB_WORKSPACE/skippy-src/.deps/whisper.cpp"
+          # llama-common is a required static archive (skippy-ffi
+          # native_link.rs required_static_archives_exist + unconditional
+          # static=llama-common link); upstream build-llama.sh targets
+          # "llama llama-common mtmd". Without it only libllama-common-base
+          # (a dependency of other targets) gets built.
           cmake --build rt-build --parallel 4 \
-            --target llama mtmd ggml ggml-base ggml-cpu
+            --target llama llama-common mtmd ggml ggml-base ggml-cpu
           find rt-build -name '*.a' -print
           # Every archive skippy-ffi's static link path expects.
           for a in src/libllama.a common/libllama-common.a \
