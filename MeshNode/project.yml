@@ -2,9 +2,11 @@ name: MeshNode
 options:
   bundleIdPrefix: works.kohaku
 packages:
+  # Local checkout prepared by the workflow (patched mesh-llm v0.81.0 with
+  # a self-built static MeshLLMFFI.xcframework). The remote package ships
+  # a dynamic-runtime FFI that cannot serve on iOS.
   MeshLLM:
-    url: https://github.com/Mesh-LLM/mesh-llm
-    from: 0.81.0
+    path: ../mesh-llm-src
 targets:
   MeshNode:
     type: application
@@ -22,8 +24,8 @@ targets:
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Mesh layer-split node on the local network
         INFOPLIST_KEY_UIFileSharingEnabled: YES
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-        MARKETING_VERSION: "0.2"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.3"
+        CURRENT_PROJECT_VERSION: "3"
         TARGETED_DEVICE_FAMILY: "1,2"
     dependencies:
       - package: MeshLLM

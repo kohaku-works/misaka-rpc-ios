@@ -155,6 +155,13 @@ final class NodeController: ObservableObject {
 
     var isBusy: Bool { status == "running" || status == "starting" }
 
+    /// Jetsam headroom in MB (os_proc_available_memory). The capacity
+    /// survey credits this figure, so log it beside the claim to see
+    /// whether the claim or the OS limit is the binding constraint.
+    func availableMemoryMB() -> Int {
+        Int(os_proc_available_memory() / 1024 / 1024)
+    }
+
     func append(_ s: String) {
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         log += "[\(ts)] \(s)\n"
@@ -165,8 +172,6 @@ final class NodeController: ObservableObject {
         guard node == nil else { return }
         UIApplication.shared.isIdleTimerDisabled = true
         status = "starting"
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let stateDir = docs.appendingPathComponent("mesh-state").path
         let config: [String: ModelJSONValue] = [
             "mode": .string("serve_only"),
             "serving": .object([
@@ -181,6 +186,8 @@ final class NodeController: ObservableObject {
                 "disable_iroh_relays": .bool(true),
                 "enumerate_host": .bool(true),
             ]),
+            // mesh-llm 0.81.0 schema: storage accepts only
+            // config_path / isolated_config (state_dir is rejected).
             "storage": .object([
                 "isolated_config": .bool(true),
             ]),
@@ -188,22 +195,17 @@ final class NodeController: ObservableObject {
         ]
         Task {
             do {
-                let bundleRuntimeDir = Bundle.main.bundleURL
-                    .appendingPathComponent("native-runtimes")
-                append("installing bundled native runtime from \(bundleRuntimeDir.path)")
-                let installed = try await NativeRuntime.resolve(
-                    NativeRuntimeResolveOptions(
-                        searchDirectories: [bundleRuntimeDir],
-                        allowDownload: false
-                    )
-                )
-                append("native runtime ready id=\(installed.nativeRuntimeId)")
+                // Static-link build: the Skippy/llama.cpp archives are
+                // linked into the app binary, so there is no native
+                // runtime to install and nothing to dlopen.
+                append("available memory before start: \(availableMemoryMB()) MB")
                 append("creating node name=\(nodeName) model=\(model) max_vram=\(maxVramGB)GB")
                 let n = try Node.fromConfig(config)
                 self.node = n
                 try await n.start()
                 status = "running"
                 append("node started")
+                append("available memory after start: \(availableMemoryMB()) MB")
                 if let st = try? await n.status() {
                     append("status running=\(st.running) mode=\(st.mode.rawValue)")
                     append(st.payloadJSON)
@@ -292,7 +294,7 @@ struct ContentView: View {
                 Section("Settings (auto-filled; manual fallback)") {
                     TextField("Node name", text: $nodeName)
                         .autocapitalization(.none).disableAutocorrection(true)
-                    Stepper(value: $maxVram, in: 0.5...3.5, step: 0.25) {
+                    Stepper(value: $maxVram, in: 0.5...2.0, step: 0.1) {
                         Text("Max VRAM claim: \(maxVram, specifier: "%.2f") GB")
                     }
                     TextField("Model ref", text: $modelRef)
@@ -428,7 +430,7 @@ struct ContentView: View {
     private func apply(_ cfg: RemoteConfig, source: String) {
         modelRef = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
         token = cfg.inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let v = cfg.maxVramGB { maxVram = min(3.5, max(0.5, v)) }
+        if let v = cfg.maxVramGB { maxVram = min(2.0, max(0.5, v)) }
         if let n = cfg.nodeName, !n.trimmingCharacters(in: .whitespaces).isEmpty {
             nodeName = n.trimmingCharacters(in: .whitespaces)
         }
