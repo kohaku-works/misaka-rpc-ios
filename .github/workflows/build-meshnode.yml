@@ -215,6 +215,9 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add aarch64-apple-ios
+          # mesh-llm's cargo-linker for darwin host build scripts
+          # requires Homebrew ld64.lld.
+          brew install lld
           cd mesh-llm-src
           cargo build -p mesh-llm-ffi --release \
             --target aarch64-apple-ios --no-default-features
