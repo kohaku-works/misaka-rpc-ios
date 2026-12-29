@@ -22,14 +22,24 @@ import MeshLLM
 //     "model": "hf://meshllm/local-model-a-layers@<40hex>",
 //     "invite_token": "<short-lived invite>",
 //     "max_vram_gb": 2.0,
-//     "node_name": "xs-node"
+//     "node_name": "xs-node",
+//     "disable_iroh_relays": true,
+//     "seed_base_url": "http://192.168.0.7:8765/seed"
 //   }
+// disable_iroh_relays defaults to true when omitted. When seed_base_url
+// is present, missing model-package.json / shared/metadata.gguf seed
+// files are fetched from <seed_base_url>/<relative path> into the HF
+// cache snapshot dir before starting; when omitted, behavior is as
+// before (runtime resolves the model itself).
 // node_name gets a per-device suffix appended (or "{device}" replaced),
 // so both XS units can share one config file.
 
 @main
 struct MeshNodeApp: App {
     init() {
+        // Artifact transfer must be open before any runtime init so layer
+        // artifacts can move between nodes (IQ3_XXS production prep).
+        setenv("MESH_LLM_ARTIFACT_TRANSFER", "open", 1)
         // Must run before the first FFI call, on the main thread, once.
         // The embedded runtime writes ~/.mesh-llm (identity key etc.);
         // the iOS data-container root is not writable, so point HOME and
@@ -94,11 +104,18 @@ struct RemoteConfig: Decodable {
     var inviteToken: String
     var maxVramGB: Double?
     var nodeName: String?
+    var disableIrohRelays: Bool?
+    var seedBaseURL: String?
+
+    /// Relays stay disabled unless the config explicitly enables them.
+    var relaysDisabled: Bool { disableIrohRelays ?? true }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, autostart, model, modelRef = "model_ref"
         case inviteToken = "invite_token", token, joinToken = "join_token"
         case maxVramGB = "max_vram_gb", nodeName = "node_name"
+        case disableIrohRelays = "disable_iroh_relays"
+        case seedBaseURL = "seed_base_url"
     }
 
     init(from decoder: Decoder) throws {
@@ -114,6 +131,8 @@ struct RemoteConfig: Decodable {
         inviteToken = inviteValue ?? tokenValue ?? joinTokenValue ?? ""
         maxVramGB = try c.decodeIfPresent(Double.self, forKey: .maxVramGB)
         nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName)
+        disableIrohRelays = try c.decodeIfPresent(Bool.self, forKey: .disableIrohRelays)
+        seedBaseURL = try c.decodeIfPresent(String.self, forKey: .seedBaseURL)
     }
 
     var isUsable: Bool {
@@ -125,7 +144,9 @@ struct RemoteConfig: Decodable {
     /// config after a failed start.
     var fingerprint: String {
         var hash: UInt64 = 5381
-        for byte in (model + "|" + inviteToken + "|" + String(maxVramGB ?? 0)).utf8 {
+        let material = model + "|" + inviteToken + "|" + String(maxVramGB ?? 0)
+            + "|" + String(relaysDisabled) + "|" + (seedBaseURL ?? "")
+        for byte in material.utf8 {
             hash = hash &* 33 &+ UInt64(byte)
         }
         return String(hash, radix: 16)
@@ -196,6 +217,159 @@ final class BonjourFinder: NSObject, NetServiceBrowserDelegate, NetServiceDelega
     }
 }
 
+// MARK: - Model seed fetch + HF cache cleanup
+
+/// Prepares the HF cache before node start:
+///  - When seed_base_url is configured, fetches any missing seed files
+///    (model-package.json, shared/metadata.gguf) from
+///    <seed_base_url>/<relative path> into
+///    <HF_HUB_CACHE>/models--<org>--<name>/snapshots/<rev>/ via a temp
+///    file, and writes refs/main with the rev. A fetch failure aborts
+///    the start (caller waits for a new config; force retries).
+///  - Removes every other models--* directory under the hub cache
+///    (leftover test models). Cleanup failures only log.
+/// With no seed_base_url the seed step is skipped entirely (previous
+/// behavior); cleanup still runs when the model ref parses.
+enum ModelSeed {
+    struct Result {
+        var ok: Bool
+        var lines: [String]
+    }
+
+    private static let seedFiles = ["model-package.json", "shared/metadata.gguf"]
+
+    /// Parses hf://<org>/<name>@<rev> into (cache dir name, rev).
+    static func parseModelRef(_ model: String) -> (dirName: String, rev: String)? {
+        let ref = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ref.hasPrefix("hf://") else { return nil }
+        let rest = String(ref.dropFirst("hf://".count))
+        guard let at = rest.lastIndex(of: "@") else { return nil }
+        let repo = String(rest[..<at])
+        let rev = String(rest[rest.index(after: at)...])
+        let parts = repo.split(separator: "/")
+        guard parts.count >= 2, !rev.isEmpty,
+              !rev.contains("/"), !repo.contains("..") else { return nil }
+        return ("models--" + repo.replacingOccurrences(of: "/", with: "--"), rev)
+    }
+
+    static func hubDir() -> URL? {
+        if let env = ProcessInfo.processInfo.environment["HF_HUB_CACHE"],
+           !env.isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true)
+        }
+        let caches = FileManager.default.urls(for: .cachesDirectory,
+                                              in: .userDomainMask).first
+        return caches?.appendingPathComponent("hf/hub", isDirectory: true)
+    }
+
+    static func prepare(model: String, seedBaseURL: String?) async -> Result {
+        var lines: [String] = []
+        let seed = seedBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSeed = !(seed ?? "").isEmpty
+        guard let parsed = parseModelRef(model) else {
+            if hasSeed {
+                lines.append("seed: cannot parse model ref \(model); not starting")
+                return Result(ok: false, lines: lines)
+            }
+            lines.append("seed: model ref not hf://...@rev; skipping seed/cleanup")
+            return Result(ok: true, lines: lines)
+        }
+        guard let hub = hubDir() else {
+            if hasSeed {
+                lines.append("seed: HF hub cache dir unresolved; not starting")
+                return Result(ok: false, lines: lines)
+            }
+            lines.append("seed: HF hub cache dir unresolved; skipping cleanup")
+            return Result(ok: true, lines: lines)
+        }
+        let fm = FileManager.default
+        let modelDir = hub.appendingPathComponent(parsed.dirName, isDirectory: true)
+        let snapshotDir = modelDir
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent(parsed.rev, isDirectory: true)
+
+        if hasSeed, let seed {
+            let base = seed.hasSuffix("/") ? String(seed.dropLast()) : seed
+            for rel in seedFiles {
+                let dest = snapshotDir.appendingPathComponent(rel)
+                if fm.fileExists(atPath: dest.path) {
+                    lines.append("seed: \(rel) already present")
+                    continue
+                }
+                guard let url = URL(string: base + "/" + rel) else {
+                    lines.append("seed: bad URL for \(rel) from \(base); not starting")
+                    return Result(ok: false, lines: lines)
+                }
+                do {
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)
+                    let cfg = URLSessionConfiguration.ephemeral
+                    cfg.timeoutIntervalForRequest = 30
+                    cfg.timeoutIntervalForResource = 600
+                    let session = URLSession(configuration: cfg)
+                    lines.append("seed: fetching \(rel) from \(url.absoluteString)")
+                    let (tmp, response) = try await session.download(from: url)
+                    if let http = response as? HTTPURLResponse,
+                       http.statusCode != 200 {
+                        try? fm.removeItem(at: tmp)
+                        lines.append("seed: \(rel) HTTP \(http.statusCode); not starting")
+                        return Result(ok: false, lines: lines)
+                    }
+                    // Stage beside the destination, then move into place
+                    // so a partial file never sits at the final path.
+                    let staging = dest.deletingLastPathComponent()
+                        .appendingPathComponent(".seed-tmp-\(UUID().uuidString)")
+                    try fm.moveItem(at: tmp, to: staging)
+                    do {
+                        try fm.moveItem(at: staging, to: dest)
+                    } catch {
+                        try? fm.removeItem(at: staging)
+                        throw error
+                    }
+                    var size: Int64 = -1
+                    if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+                       let num = attrs[.size] as? NSNumber {
+                        size = num.int64Value
+                    }
+                    lines.append("seed: \(rel) placed (\(size) bytes)")
+                } catch {
+                    lines.append("seed: \(rel) failed: \(error.localizedDescription); not starting")
+                    return Result(ok: false, lines: lines)
+                }
+            }
+            // refs/main -> rev, matching the HF cache layout.
+            do {
+                let refsDir = modelDir.appendingPathComponent("refs", isDirectory: true)
+                try fm.createDirectory(at: refsDir, withIntermediateDirectories: true)
+                try parsed.rev.write(to: refsDir.appendingPathComponent("main"),
+                                     atomically: true, encoding: .utf8)
+                lines.append("seed: refs/main = \(parsed.rev)")
+            } catch {
+                lines.append("seed: writing refs/main failed: \(error.localizedDescription); not starting")
+                return Result(ok: false, lines: lines)
+            }
+        }
+
+        // Cleanup: drop every other models--* (leftover test models).
+        // Failures log only and never block the start.
+        do {
+            let entries = try fm.contentsOfDirectory(atPath: hub.path)
+            for entry in entries
+            where entry.hasPrefix("models--") && entry != parsed.dirName {
+                do {
+                    try fm.removeItem(at: hub.appendingPathComponent(entry))
+                    lines.append("cleanup: removed \(entry)")
+                } catch {
+                    lines.append("cleanup: could not remove \(entry): \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            lines.append("cleanup: listing hub cache failed: \(error.localizedDescription)")
+        }
+        return Result(ok: true, lines: lines)
+    }
+}
+
 // MARK: - Node controller
 
 @MainActor
@@ -219,7 +393,8 @@ final class NodeController: ObservableObject {
         if log.count > 20000 { log = String(log.suffix(20000)) }
     }
 
-    func start(token: String, model: String, maxVramGB: Double, nodeName: String) {
+    func start(token: String, model: String, maxVramGB: Double, nodeName: String,
+               disableIrohRelays: Bool = true, seedBaseURL: String? = nil) {
         guard node == nil else { return }
         UIApplication.shared.isIdleTimerDisabled = true
         status = "starting"
@@ -234,7 +409,7 @@ final class NodeController: ObservableObject {
                 "auto_join": .bool(false),
                 "publish": .bool(false),
                 "node_name": .string(nodeName),
-                "disable_iroh_relays": .bool(true),
+                "disable_iroh_relays": .bool(disableIrohRelays),
                 "enumerate_host": .bool(true),
             ]),
             // mesh-llm 0.81.0 schema: storage accepts only
@@ -245,12 +420,23 @@ final class NodeController: ObservableObject {
             "startup_timeout": .object(["secs": .number(120), "nanos": .number(0)]),
         ]
         Task {
+            // Seed fetch + cache cleanup run after config fetch, right
+            // before start. A seed failure leaves status=error so the
+            // auto loop waits for a new config (force button retries).
+            let prep = await ModelSeed.prepare(model: model, seedBaseURL: seedBaseURL)
+            prep.lines.forEach { append($0) }
+            guard prep.ok else {
+                status = "error"
+                append("seed preparation failed; not starting, waiting for new config")
+                UIApplication.shared.isIdleTimerDisabled = false
+                return
+            }
             do {
                 // Static-link build: the Skippy/llama.cpp archives are
                 // linked into the app binary, so there is no native
                 // runtime to install and nothing to dlopen.
                 append("available memory before start: \(availableMemoryMB()) MB")
-                append("creating node name=\(nodeName) model=\(model) max_vram=\(maxVramGB)GB")
+                append("creating node name=\(nodeName) model=\(model) max_vram=\(maxVramGB)GB disable_iroh_relays=\(disableIrohRelays)")
                 let n = try Node.fromConfig(config)
                 self.node = n
                 try await n.start()
@@ -305,6 +491,9 @@ struct ContentView: View {
     @AppStorage("maxVram") private var maxVram = 2.0
     @AppStorage("autoFetch") private var autoFetch = true
     @State private var token = ""
+    // Last fetched config values, also used by manual start.
+    @State private var disableIrohRelays = true
+    @State private var seedBaseURL: String? = nil
     @State private var configStatus = "not fetched yet"
     @State private var fetching = false
     @State private var failedFingerprint = ""
@@ -362,7 +551,9 @@ struct ContentView: View {
                         ctl.start(token: token.trimmingCharacters(in: .whitespacesAndNewlines),
                                   model: modelRef.trimmingCharacters(in: .whitespacesAndNewlines),
                                   maxVramGB: maxVram,
-                                  nodeName: resolvedNodeName(nodeName.trimmingCharacters(in: .whitespaces)))
+                                  nodeName: resolvedNodeName(nodeName.trimmingCharacters(in: .whitespaces)),
+                                  disableIrohRelays: disableIrohRelays,
+                                  seedBaseURL: seedBaseURL)
                     }.disabled(ctl.isBusy || token.isEmpty)
                     Button("Refresh status") { ctl.refreshStatus() }
                     Button("Stop", role: .destructive) { ctl.stop() }
@@ -456,7 +647,8 @@ struct ContentView: View {
                 }
                 let name = resolvedNodeName(nodeName)
                 ctl.append("config applied from \(base); starting as \(name)")
-                ctl.start(token: token, model: modelRef, maxVramGB: maxVram, nodeName: name)
+                ctl.start(token: token, model: modelRef, maxVramGB: maxVram, nodeName: name,
+                          disableIrohRelays: disableIrohRelays, seedBaseURL: seedBaseURL)
                 // Remember fingerprint; cleared if the node reaches running.
                 let fp = cfg.fingerprint
                 Task {
@@ -488,8 +680,11 @@ struct ContentView: View {
         if let n = cfg.nodeName, !n.trimmingCharacters(in: .whitespaces).isEmpty {
             nodeName = n.trimmingCharacters(in: .whitespaces)
         }
+        disableIrohRelays = cfg.relaysDisabled
+        let seed = cfg.seedBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        seedBaseURL = (seed?.isEmpty == false) ? seed : nil
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         configStatus = "fetched \(ts) from \(source)"
-        ctl.append("config fetched from \(source): model=\(modelRef) max_vram=\(maxVram)GB name=\(resolvedNodeName(nodeName)) token=(\(token.count) chars, hidden)")
+        ctl.append("config fetched from \(source): model=\(modelRef) max_vram=\(maxVram)GB name=\(resolvedNodeName(nodeName)) disable_iroh_relays=\(disableIrohRelays) seed_base_url=\(seedBaseURL ?? "(none)") token=(\(token.count) chars, hidden)")
     }
 }
