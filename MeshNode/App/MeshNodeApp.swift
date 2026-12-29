@@ -29,8 +29,59 @@ import MeshLLM
 
 @main
 struct MeshNodeApp: App {
+    init() {
+        // Must run before the first FFI call, on the main thread, once.
+        // The embedded runtime writes ~/.mesh-llm (identity key etc.);
+        // the iOS data-container root is not writable, so point HOME and
+        // related dirs at short Library paths (sandbox deny confirmed
+        // file-write-create on <container>/.mesh-llm, 2026-12-29).
+        signal(SIGPIPE, SIG_IGN)
+        let fm = FileManager.default
+        if let support = try? fm.url(for: .applicationSupportDirectory,
+                                     in: .userDomainMask,
+                                     appropriateFor: nil, create: true) {
+            var home = support.appendingPathComponent("mh", isDirectory: true)
+            try? fm.createDirectory(at: home, withIntermediateDirectories: true)
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? home.setResourceValues(rv)
+            let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            let hf = caches?.appendingPathComponent("hf", isDirectory: true)
+            if let hf { try? fm.createDirectory(at: hf, withIntermediateDirectories: true) }
+            setenv("HOME", home.path, 1)
+            setenv("MESH_LLM_DATA_DIR",
+                   home.appendingPathComponent(".mesh-llm").path, 1)
+            if let hf {
+                setenv("HF_HOME", hf.path, 1)
+                setenv("HF_HUB_CACHE", hf.appendingPathComponent("hub").path, 1)
+            }
+            setenv("RUST_BACKTRACE", "1", 1)
+            setenv("RUST_LOG", "debug", 1)
+            // Capture Rust stderr for diagnosis; read back on error.
+            let errPath = home.appendingPathComponent("stderr.log").path
+            freopen(errPath, "a", stderr)
+            setvbuf(stderr, nil, _IONBF, 0)
+            MeshNodeEnv.homePath = home.path
+            MeshNodeEnv.stderrPath = errPath
+        }
+    }
+
     var body: some Scene {
         WindowGroup { ContentView() }
+    }
+}
+
+/// Paths resolved at launch (never persisted; container UUID can change).
+enum MeshNodeEnv {
+    static var homePath = ""
+    static var stderrPath = ""
+
+    static func stderrTail(lines: Int = 30) -> String {
+        guard !stderrPath.isEmpty,
+              let text = try? String(contentsOfFile: stderrPath, encoding: .utf8)
+        else { return "" }
+        let tail = text.split(separator: "\n").suffix(lines)
+        return tail.joined(separator: "\n")
     }
 }
 
@@ -213,6 +264,9 @@ final class NodeController: ObservableObject {
             } catch {
                 status = "error"
                 append("ERROR: \(error)")
+                append("ERROR detail: \(String(reflecting: error))")
+                let tail = MeshNodeEnv.stderrTail()
+                if !tail.isEmpty { append("stderr tail:\n\(tail)") }
                 self.node = nil
                 UIApplication.shared.isIdleTimerDisabled = false
             }
