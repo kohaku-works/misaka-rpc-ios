@@ -106,6 +106,7 @@ struct RemoteConfig: Decodable {
     var nodeName: String?
     var disableIrohRelays: Bool?
     var seedBaseURL: String?
+    var seedFiles: [String]?
 
     /// Relays stay disabled unless the config explicitly enables them.
     var relaysDisabled: Bool { disableIrohRelays ?? true }
@@ -116,6 +117,7 @@ struct RemoteConfig: Decodable {
         case maxVramGB = "max_vram_gb", nodeName = "node_name"
         case disableIrohRelays = "disable_iroh_relays"
         case seedBaseURL = "seed_base_url"
+        case seedFiles = "seed_files"
     }
 
     init(from decoder: Decoder) throws {
@@ -133,6 +135,7 @@ struct RemoteConfig: Decodable {
         nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName)
         disableIrohRelays = try c.decodeIfPresent(Bool.self, forKey: .disableIrohRelays)
         seedBaseURL = try c.decodeIfPresent(String.self, forKey: .seedBaseURL)
+        seedFiles = try c.decodeIfPresent([String].self, forKey: .seedFiles)
     }
 
     var isUsable: Bool {
@@ -146,6 +149,7 @@ struct RemoteConfig: Decodable {
         var hash: UInt64 = 5381
         let material = model + "|" + inviteToken + "|" + String(maxVramGB ?? 0)
             + "|" + String(relaysDisabled) + "|" + (seedBaseURL ?? "")
+            + "|" + (seedFiles ?? []).joined(separator: ",")
         for byte in material.utf8 {
             hash = hash &* 33 &+ UInt64(byte)
         }
@@ -262,7 +266,7 @@ enum ModelSeed {
         return caches?.appendingPathComponent("hf/hub", isDirectory: true)
     }
 
-    static func prepare(model: String, seedBaseURL: String?) async -> Result {
+    static func prepare(model: String, seedBaseURL: String?, extraSeedFiles: [String] = []) async -> Result {
         var lines: [String] = []
         let seed = seedBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasSeed = !(seed ?? "").isEmpty
@@ -290,7 +294,8 @@ enum ModelSeed {
 
         if hasSeed, let seed {
             let base = seed.hasSuffix("/") ? String(seed.dropLast()) : seed
-            for rel in seedFiles {
+            let allSeedFiles = seedFiles + extraSeedFiles.filter { !$0.contains("..") && !$0.hasPrefix("/") && !seedFiles.contains($0) }
+            for rel in allSeedFiles {
                 let dest = snapshotDir.appendingPathComponent(rel)
                 if fm.fileExists(atPath: dest.path) {
                     lines.append("seed: \(rel) already present")
@@ -305,7 +310,7 @@ enum ModelSeed {
                                            withIntermediateDirectories: true)
                     let cfg = URLSessionConfiguration.ephemeral
                     cfg.timeoutIntervalForRequest = 30
-                    cfg.timeoutIntervalForResource = 600
+                    cfg.timeoutIntervalForResource = 3600
                     let session = URLSession(configuration: cfg)
                     lines.append("seed: fetching \(rel) from \(url.absoluteString)")
                     let (tmp, response) = try await session.download(from: url)
@@ -394,7 +399,8 @@ final class NodeController: ObservableObject {
     }
 
     func start(token: String, model: String, maxVramGB: Double, nodeName: String,
-               disableIrohRelays: Bool = true, seedBaseURL: String? = nil) {
+               disableIrohRelays: Bool = true, seedBaseURL: String? = nil,
+               seedFiles: [String] = []) {
         guard node == nil else { return }
         UIApplication.shared.isIdleTimerDisabled = true
         status = "starting"
@@ -423,7 +429,8 @@ final class NodeController: ObservableObject {
             // Seed fetch + cache cleanup run after config fetch, right
             // before start. A seed failure leaves status=error so the
             // auto loop waits for a new config (force button retries).
-            let prep = await ModelSeed.prepare(model: model, seedBaseURL: seedBaseURL)
+            let prep = await ModelSeed.prepare(model: model, seedBaseURL: seedBaseURL,
+                                               extraSeedFiles: seedFiles)
             prep.lines.forEach { append($0) }
             guard prep.ok else {
                 status = "error"
@@ -494,6 +501,7 @@ struct ContentView: View {
     // Last fetched config values, also used by manual start.
     @State private var disableIrohRelays = true
     @State private var seedBaseURL: String? = nil
+    @State private var seedFiles: [String] = []
     @State private var configStatus = "not fetched yet"
     @State private var fetching = false
     @State private var failedFingerprint = ""
@@ -553,7 +561,7 @@ struct ContentView: View {
                                   maxVramGB: maxVram,
                                   nodeName: resolvedNodeName(nodeName.trimmingCharacters(in: .whitespaces)),
                                   disableIrohRelays: disableIrohRelays,
-                                  seedBaseURL: seedBaseURL)
+                                  seedBaseURL: seedBaseURL, seedFiles: seedFiles)
                     }.disabled(ctl.isBusy || token.isEmpty)
                     Button("Refresh status") { ctl.refreshStatus() }
                     Button("Stop", role: .destructive) { ctl.stop() }
@@ -648,7 +656,7 @@ struct ContentView: View {
                 let name = resolvedNodeName(nodeName)
                 ctl.append("config applied from \(base); starting as \(name)")
                 ctl.start(token: token, model: modelRef, maxVramGB: maxVram, nodeName: name,
-                          disableIrohRelays: disableIrohRelays, seedBaseURL: seedBaseURL)
+                          disableIrohRelays: disableIrohRelays, seedBaseURL: seedBaseURL, seedFiles: seedFiles)
                 // Remember fingerprint; cleared if the node reaches running.
                 let fp = cfg.fingerprint
                 Task {
@@ -683,6 +691,7 @@ struct ContentView: View {
         disableIrohRelays = cfg.relaysDisabled
         let seed = cfg.seedBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         seedBaseURL = (seed?.isEmpty == false) ? seed : nil
+        seedFiles = cfg.seedFiles ?? []
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         configStatus = "fetched \(ts) from \(source)"
         ctl.append("config fetched from \(source): model=\(modelRef) max_vram=\(maxVram)GB name=\(resolvedNodeName(nodeName)) disable_iroh_relays=\(disableIrohRelays) seed_base_url=\(seedBaseURL ?? "(none)") token=(\(token.count) chars, hidden)")
