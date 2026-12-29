@@ -7,9 +7,6 @@ workflows:
     name: build-meshnode-ipa
     max_build_duration: 120
     instance_type: mac_mini_m2
-    environment:
-      vars:
-        RUSTC_WRAPPER: ''
     scripts:
     - name: Clone mesh-llm v0.81.0 and skippy pin
       script: 'set -euo pipefail
